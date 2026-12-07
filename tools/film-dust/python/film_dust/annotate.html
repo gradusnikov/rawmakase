@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="annotate-token" content="{{TOKEN}}">
 <title>Film dust annotation</title>
 <style>
   :root { --bg:#1b1d21; --panel:#24272d; --line:#3a3e46; --text:#e4e6ea; --dim:#9aa0aa; --accent:#6cb6ff; }
@@ -94,11 +95,16 @@ const $ = id => document.getElementById(id);
 const view = $("view"), vctx = view.getContext("2d");
 const mini = $("minimap"), mctx = mini.getContext("2d");
 const COLORS = { 1: [255, 48, 48], 2: [255, 200, 0] };
+const TOKEN = document.querySelector('meta[name="annotate-token"]').content;
 
 const S = {
   queue: [], index: 0, meta: null,
   ctx: null, cw: 0, ch: 0, ov: null, ow: 0, oh: 0,
   label: null, size: 512, dirty: false, undo: [],
+  // loadId names the region shown (results for another are dropped); rev counts edits,
+  // so a save only clears `dirty` when nothing changed while it was in flight; busy
+  // runs one save or navigation at a time.
+  loads: 0, loadId: 0, rev: 0, busy: false,
   tool: "brush", cls: 1, brush: 4, tol: 0.12, dil: 1, alpha: 0.45, hide: false,
   positive: true, black: 0, white: 1, gamma: 1,
   scale: 1, ox: 0, oy: 0, full: false,
@@ -114,8 +120,8 @@ async function api(path, opts) {
 function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.add("show"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove("show"), 1600); }
 
 // ---- queue -----------------------------------------------------------------
-const MARK = { reviewed: "✓", unreviewed: "·", changed: "!", invalid: "✗" };
-const MARKCOLOR = { reviewed: "#5fd37a", unreviewed: "#9aa0aa", changed: "#ffb347", invalid: "#ff5050" };
+const MARK = { reviewed: "✓", unreviewed: "·", changed: "!", unbound: "?", invalid: "✗" };
+const MARKCOLOR = { reviewed: "#5fd37a", unreviewed: "#9aa0aa", changed: "#ffb347", unbound: "#c58aff", invalid: "#ff5050" };
 async function loadQueue() { S.queue = await (await api("/api/queue")).json(); renderQueue(); }
 function renderQueue() {
   const q = $("queue"); q.innerHTML = "";
@@ -129,7 +135,7 @@ function renderQueue() {
     d.className = "item" + (i === S.index ? " current" : "");
     d.innerHTML = `<span class="st" style="color:${MARKCOLOR[it.status]}">${MARK[it.status]}</span><span>${i + 1}. ${it.frame.split("/").slice(-1)[0]} · ${it.stratum}</span>`;
     d.title = `${it.id}\n${it.group} (${it.kind})`;
-    d.onclick = () => go(i);
+    d.onclick = () => run(() => go(i));
     q.appendChild(d);
   });
   $("hProgress").textContent = `starter ${starterDone}/${starterAll} · all ${done}/${S.queue.length} reviewed`;
@@ -137,16 +143,26 @@ function renderQueue() {
 }
 
 // ---- loading a region ------------------------------------------------------
+async function run(fn) {
+  // One save or navigation at a time: a second Enter while the first is saving or the
+  // next region is loading is dropped, never applied to the wrong region.
+  if (S.busy) { toast("Busy: one moment"); return; }
+  S.busy = true;
+  try { await fn(); } catch (err) { toast(err.message); } finally { S.busy = false; }
+}
 async function go(i) {
   if (i < 0 || i >= S.queue.length) return;
-  if (S.dirty) await save(false, true);
-  S.index = i;
+  if (S.dirty && !(await save(false, true))) return;
+  const id = ++S.loads;
   const m = await (await api(`/api/region/${i}/meta`)).json();
   const [c, o, l] = await Promise.all([
     api(`/api/region/${i}/context`).then(r => r.arrayBuffer()),
     api(`/api/region/${i}/overview`).then(r => r.arrayBuffer()),
     api(`/api/region/${i}/label`).then(r => r.arrayBuffer()),
   ]);
+  if (id !== S.loads) return;            // superseded by a later load
+  // Everything about the region is published together, only now it is all here.
+  S.index = i; S.loadId = id; S.rev = 0;
   S.meta = m; S.size = m.size;
   S.cw = m.context[2] - m.context[0]; S.ch = m.context[3] - m.context[1];
   S.ctx = new Float32Array(c);
@@ -204,7 +220,7 @@ function renderLabel() {
   c.putImageData(img, 0, 0); draw();
 }
 function pushUndo() { S.undo.push(S.label.slice()); if (S.undo.length > 60) S.undo.shift(); }
-function changed() { S.dirty = true; setStatus(S.meta.status); renderLabel(); }
+function changed() { S.rev++; S.dirty = true; setStatus(S.meta.status); renderLabel(); }
 
 // ---- view ------------------------------------------------------------------
 function resize() { view.width = view.clientWidth; view.height = view.clientHeight; draw(); }
@@ -298,11 +314,13 @@ function fillPoly() {
   S.poly = []; changed();
 }
 async function growAt(x, y) {
+  const id = S.loadId, cls = S.cls, dil = S.dil;
   const r = await api(`/api/region/${S.index}/grow?x=${Math.floor(x)}&y=${Math.floor(y)}&tolerance=${S.tol}`);
   let m = new Uint8Array(await r.arrayBuffer());
+  if (id !== S.loadId) return;           // the region changed meanwhile: drop it
   let count = m.reduce((a, b) => a + b, 0);
   if (!count) { toast("Nothing above the tolerance there (or a flood): lower or raise the tolerance"); return; }
-  for (let d = 0; d < S.dil; d++) {
+  for (let d = 0; d < dil; d++) {
     const g = m.slice();
     for (let yy = 0; yy < S.size; yy++) for (let xx = 0; xx < S.size; xx++) if (m[yy * S.size + xx]) {
       if (xx > 0) g[yy * S.size + xx - 1] = 1; if (xx < S.size - 1) g[yy * S.size + xx + 1] = 1;
@@ -311,7 +329,7 @@ async function growAt(x, y) {
     m = g;
   }
   pushUndo();
-  for (let k = 0; k < m.length; k++) if (m[k]) S.label[k] = S.cls;
+  for (let k = 0; k < m.length; k++) if (m[k]) S.label[k] = cls;
   changed(); toast(`grew ${m.reduce((a, b) => a + b, 0)} px`);
 }
 
@@ -351,18 +369,30 @@ mini.addEventListener("click", e => {
 });
 
 // ---- saving ----------------------------------------------------------------
+// Saves exactly what was shown when it started, to the region it was of, and says
+// whether that is still all there is (no edit made while it was in flight).
 async function save(reviewed, quiet) {
-  const r = await api(`/api/region/${S.index}/label?reviewed=${reviewed ? 1 : 0}`, { method: "POST", body: S.label });
-  const res = await r.json(); S.dirty = false; S.meta.status = res.status;
-  S.queue[S.index].status = res.status; setStatus(res.status); renderQueue();
+  const idx = S.index, id = S.loadId, rev = S.rev, body = S.label.slice();
+  const r = await api(`/api/region/${idx}/label?reviewed=${reviewed ? 1 : 0}&identity=${S.meta.identity}`,
+                      { method: "POST", body, headers: { "X-Annotate-Token": TOKEN } });
+  const res = await r.json();
+  S.queue[idx].status = res.status;
+  const current = id === S.loadId && rev === S.rev;
+  if (id === S.loadId) { S.meta.status = res.status; if (current) S.dirty = false; setStatus(S.meta.status); }
+  renderQueue();
   if (!quiet) toast(reviewed ? "Saved and marked reviewed" : "Draft saved");
+  return current;
 }
-async function reviewedNext() { await save(true); if (S.index + 1 < S.queue.length) go(S.index + 1); }
+async function reviewedNext() {
+  if (!(await save(true))) { toast("Edited while saving: press Enter again to review the edit"); return; }
+  if (S.index + 1 < S.queue.length) await go(S.index + 1);
+}
 async function cleanNext() {
   if (S.label.some(v => v) && !confirm("This region has painted pixels. Mark it all clean anyway?")) return;
-  pushUndo(); S.label.fill(0); renderLabel(); await reviewedNext();
+  pushUndo(); S.label.fill(0); changed();   // an edit like any other: stays unsaved if the save fails
+  await reviewedNext();
 }
-function nextUnreviewed() {
+async function nextUnreviewed() {
   for (let k = 1; k <= S.queue.length; k++) { const i = (S.index + k) % S.queue.length; if (S.queue[i].status !== "reviewed") return go(i); }
   toast("Every region is reviewed");
 }
@@ -397,14 +427,16 @@ $("bAuto").onclick = autoLevels;
 $("bTone0").onclick = () => { S.black = 0; S.white = 1; S.gamma = 1; syncSliders(); renderTone(); };
 $("bFull").onclick = () => { S.full = !S.full; syncSliders(); draw(); };
 $("bFit").onclick = fit; $("bCtx").onclick = wholeContext;
-$("bSave").onclick = () => reviewedNext().catch(fail); $("bClean").onclick = () => cleanNext().catch(fail);
-$("bDraft").onclick = () => save(false).catch(fail);
-$("bPrev").onclick = () => go(S.index - 1).catch(fail); $("bNext").onclick = () => go(S.index + 1).catch(fail);
-$("bUnrev").onclick = () => nextUnreviewed();
+$("bSave").onclick = () => run(reviewedNext); $("bClean").onclick = () => run(cleanNext);
+$("bDraft").onclick = () => run(() => save(false));
+$("bPrev").onclick = () => run(() => go(S.index - 1)); $("bNext").onclick = () => run(() => go(S.index + 1));
+$("bUnrev").onclick = () => run(nextUnreviewed);
 
 window.addEventListener("keydown", e => {
   if (e.target.tagName === "INPUT" || !S.meta) return;
   const k = e.key;
+  // A held key repeats: never let a repeat save, review or move on.
+  if (e.repeat && ["Enter", "c", "C", "s", "S", "n", "N", "p", "P", "u", "U"].includes(k)) { e.preventDefault(); return; }
   if (k === " ") { e.preventDefault(); if (!S.hide) { S.hide = true; draw(); } return; }
   if ((k === "z" || k === "Z") ) { e.preventDefault(); if (S.undo.length) { S.label = S.undo.pop(); changed(); } return; }
   const act = {
@@ -414,8 +446,8 @@ window.addEventListener("keydown", e => {
     "]": () => { S.brush = Math.min(40, S.brush + 1); syncSliders(); draw(); },
     ",": () => setTol(S.tol - 0.01), ".": () => setTol(S.tol + 0.01),
     "Escape": () => { S.poly = []; draw(); },
-    "Enter": () => reviewedNext().catch(fail), "c": () => cleanNext().catch(fail), "s": () => save(false).catch(fail),
-    "n": () => go(S.index + 1).catch(fail), "p": () => go(S.index - 1).catch(fail), "u": () => nextUnreviewed(),
+    "Enter": () => run(reviewedNext), "c": () => run(cleanNext), "s": () => run(() => save(false)),
+    "n": () => run(() => go(S.index + 1)), "p": () => run(() => go(S.index - 1)), "u": () => run(nextUnreviewed),
     "f": () => { S.full = !S.full; syncSliders(); draw(); }, "r": fit, "w": wholeContext,
     "i": () => { S.positive = !S.positive; syncSliders(); renderTone(); }, "a": autoLevels,
   }[k.length === 1 ? k.toLowerCase() : k];
@@ -429,7 +461,7 @@ window.addEventListener("beforeunload", e => { if (S.dirty) { e.preventDefault()
   resize(); syncSliders(); setTool("brush"); setCls(1);
   await loadQueue();
   const first = S.queue.findIndex(it => it.status !== "reviewed");
-  await go(first < 0 ? 0 : first);
+  await run(() => go(first < 0 ? 0 : first));
 })().catch(fail);
 </script>
 </body>

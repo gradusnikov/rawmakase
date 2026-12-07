@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import threading
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -122,6 +123,23 @@ class Session:
         kinds = {f: v.get("kind") for v in split["groups"].values() for f in v["frames"]}
         self.items = [{**r, "kind": kinds.get(r["frame"])} for r in queue(split, doc["regions"], doc.get("seed", 0))]
         self.lock = threading.Lock()
+        # Required on every change: a page of another origin can't learn it, so it can't
+        # write labels (a simple cross-origin POST needs no permission to be sent).
+        self.token = secrets.token_urlsafe(24)
+        self.port = 0
+
+    def identity(self, r: dict) -> str:
+        """What the page shows of a region: its definition and its frame's prepared source
+        stamp. A save must name the identity it was made on, so a label is never certified
+        against a region or source that changed after the annotator saw it."""
+        stamp = self.work / "canonical" / r["frame"] / "prepared.json"
+        source = stamp.read_bytes() if stamp.exists() else b""
+        region = json.dumps({k: r[k] for k in ("id", "frame", "x", "y", "size", "stratum")}, sort_keys=True)
+        return hashlib.sha256(region.encode() + b"\0" + source).hexdigest()
+
+    def stamp(self, frame_id: str) -> str:
+        p = self.work / "canonical" / frame_id / "prepared.json"
+        return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
     def status(self) -> list[dict]:
         state = crops.review_status(self.regions_dir, self.items)
@@ -139,35 +157,39 @@ class Session:
 
     def meta(self, index: int) -> dict:
         r = self.item(index)
-        image = frame(self.work, r["frame"])
+        image = frame(self.work, r["frame"], self.stamp(r["frame"]))
         h, w = image.shape
         cx0, cy0, cx1, cy1 = context_box(r, (h, w))
         scale = overview_scale((h, w))
         return {"index": index, "id": r["id"], "frame": r["frame"], "group": r["group"], "kind": r["kind"],
                 "stratum": r["stratum"], "size": r["size"], "region": [r["x"], r["y"]],
                 "frame_size": [w, h], "context": [cx0, cy0, cx1, cy1], "overview_scale": scale,
-                "white": white_point(self.work, r["frame"]), "count": len(self.items), "starter": self.starter,
-                "status": crops.review_status(self.regions_dir, [r])[r["id"]]}
+                "white": white_point(self.work, r["frame"], self.stamp(r["frame"])), "count": len(self.items),
+                "starter": self.starter, "status": crops.review_status(self.regions_dir, [r])[r["id"]],
+                "identity": self.identity(r)}
 
     def context(self, index: int) -> bytes:
         r = self.item(index)
-        image = frame(self.work, r["frame"])
+        image = frame(self.work, r["frame"], self.stamp(r["frame"]))
         x0, y0, x1, y1 = context_box(r, image.shape)
         return np.ascontiguousarray(image[y0:y1, x0:x1], np.float32).tobytes()
 
     def overview(self, index: int) -> bytes:
-        return overview(self.work, self.item(index)["frame"]).tobytes()
+        f = self.item(index)["frame"]
+        return overview(self.work, f, self.stamp(f)).tobytes()
 
     def label(self, index: int) -> bytes:
         r = self.item(index)
         return np.ascontiguousarray(crops.check_label(self.label_path(r), r["size"]), np.uint8).tobytes()
 
-    def save(self, index: int, body: bytes, reviewed: bool, client: str = "") -> dict:
+    def save(self, index: int, body: bytes, reviewed: bool, identity: str, client: str = "") -> dict:
         r = self.item(index)
         label = np.frombuffer(body, np.uint8)
         if label.size != r["size"] ** 2:
             raise ValueError(f"expected {r['size'] ** 2} label bytes, got {label.size}")
         with self.lock:
+            if identity != self.identity(r):
+                raise Stale(f"{r['id']} or its frame's source changed since the page loaded it: reload the region")
             save_label(self.label_path(r), label.reshape(r["size"], r["size"]).copy(), r["size"])
             if reviewed:
                 crops.mark_reviewed(self.regions_dir, [r["id"]], self.reviewer)
@@ -183,9 +205,10 @@ class Session:
     def grow(self, index: int, x: int, y: int, tolerance: float) -> bytes:
         """Click-to-grow at region coordinates (x, y): a mask of the region's size."""
         r = self.item(index)
-        image = frame(self.work, r["frame"])
+        stamp = self.stamp(r["frame"])
+        image = frame(self.work, r["frame"], stamp)
         cx0, cy0, cx1, cy1 = context_box(r, image.shape)
-        ctx = context_attenuation(self.work, r["frame"], (cx0, cy0, cx1, cy1))
+        ctx = context_attenuation(self.work, r["frame"], (cx0, cy0, cx1, cy1), stamp)
         box = (r["x"] - cx0, r["y"] - cy0, r["x"] - cx0 + r["size"], r["y"] - cy0 + r["size"])
         mask = grow_from(ctx, box, (x + r["x"] - cx0, y + r["y"] - cy0), tolerance)
         return mask.astype(np.uint8).tobytes()
@@ -209,15 +232,21 @@ def grow_from(a: np.ndarray, box, seed_xy, tolerance: float, limit: int = GROW_M
     return out if out.sum() <= limit else np.zeros(sub.shape, bool)
 
 
+class Stale(Exception):
+    """A save made on a region or source that has changed since."""
+
+
+# The caches below are keyed by the frame's prepared-source stamp too, so a refreshed
+# frame is read anew.
 @lru_cache(maxsize=4)
-def frame(work: Path, frame_id: str) -> np.ndarray:
+def frame(work: Path, frame_id: str, stamp: str = "") -> np.ndarray:
     return np.load(work / "canonical" / frame_id / "intensity.npy", mmap_mode="r")
 
 
 @lru_cache(maxsize=16)
-def white_point(work: Path, frame_id: str) -> float:
+def white_point(work: Path, frame_id: str, stamp: str = "") -> float:
     """The frame's 99.5th percentile: the clear film base, white in the positive view."""
-    return float(np.percentile(np.asarray(frame(work, frame_id)[::7, ::7]), 99.5))
+    return float(np.percentile(np.asarray(frame(work, frame_id, stamp)[::7, ::7]), 99.5))
 
 
 def overview_scale(shape: tuple[int, int]) -> int:
@@ -225,9 +254,9 @@ def overview_scale(shape: tuple[int, int]) -> int:
 
 
 @lru_cache(maxsize=8)
-def overview(work: Path, frame_id: str) -> np.ndarray:
+def overview(work: Path, frame_id: str, stamp: str = "") -> np.ndarray:
     """The whole frame, block-averaged by `overview_scale`."""
-    image = frame(work, frame_id)
+    image = frame(work, frame_id, stamp)
     s = overview_scale(image.shape)
     h, w = (image.shape[0] // s) * s, (image.shape[1] // s) * s
     return np.ascontiguousarray(np.asarray(image[:h, :w], np.float32).reshape(h // s, s, w // s, s).mean((1, 3)),
@@ -235,17 +264,28 @@ def overview(work: Path, frame_id: str) -> np.ndarray:
 
 
 @lru_cache(maxsize=8)
-def context_attenuation(work: Path, frame_id: str, box: tuple[int, int, int, int]) -> np.ndarray:
+def context_attenuation(work: Path, frame_id: str, box: tuple[int, int, int, int], stamp: str = "") -> np.ndarray:
     x0, y0, x1, y1 = box
-    return attenuation(np.asarray(frame(work, frame_id)[y0:y1, x0:x1]))
+    return attenuation(np.asarray(frame(work, frame_id, stamp)[y0:y1, x0:x1]))
 
 
 def handler(session: Session):
     page = Path(__file__).with_name("annotate.html")
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30  # a request that stalls can't hold a thread forever
+
         def log_message(self, *args):
             pass
+
+        def local(self) -> bool:
+            """Whether the request names this server as 127.0.0.1 or localhost (a page
+            reaching it through another host name, as DNS rebinding does, is refused)."""
+            hosts = {f"127.0.0.1:{session.port}", f"localhost:{session.port}"}
+            if self.headers.get("Host") not in hosts:
+                return False
+            origin = self.headers.get("Origin")
+            return origin is None or origin in {f"http://{h}" for h in hosts}
 
         def send(self, code: int, body: bytes, kind: str = "application/json"):
             self.send_response(code)
@@ -265,9 +305,12 @@ def handler(session: Session):
 
         def do_GET(self):
             parts, q = self.route()
+            if not self.local():
+                return self.send(403, b'{"error": "not this server"}')
             try:
                 if not parts:
-                    return self.send(200, page.read_bytes(), "text/html; charset=utf-8")
+                    html = page.read_bytes().replace(b"{{TOKEN}}", session.token.encode())
+                    return self.send(200, html, "text/html; charset=utf-8")
                 if parts == ["api", "queue"]:
                     return self.send(200, json.dumps(session.status()).encode())
                 if len(parts) == 4 and parts[:2] == ["api", "region"]:
@@ -289,13 +332,22 @@ def handler(session: Session):
 
         def do_POST(self):
             parts, q = self.route()
+            if not self.local() or not secrets.compare_digest(self.headers.get("X-Annotate-Token", ""), session.token):
+                return self.send(403, b'{"error": "not allowed"}')
             try:
                 if len(parts) == 4 and parts[:2] == ["api", "region"] and parts[3] == "label":
-                    body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                    result = session.save(int(parts[2]), body, q.get("reviewed") == "1",
+                    # The region and the exact body size are checked before anything is read.
+                    r = session.item(int(parts[2]))
+                    length = int(self.headers.get("Content-Length", "-1"))
+                    if length != r["size"] ** 2:
+                        return self.send(400, json.dumps({"error": f"a label is {r['size'] ** 2} bytes"}).encode())
+                    body = self.rfile.read(length)
+                    result = session.save(int(parts[2]), body, q.get("reviewed") == "1", q.get("identity", ""),
                                           self.headers.get("User-Agent", "")[:120])
                     return self.send(200, json.dumps(result).encode())
                 self.send(404, b'{"error": "not found"}')
+            except Stale as e:
+                self.send(409, json.dumps({"error": str(e)}).encode())
             except (KeyError, ValueError, SystemExit) as e:
                 self.fail(e)
 
@@ -305,6 +357,7 @@ def handler(session: Session):
 def serve(work: Path, partition: str, reviewer: str, port: int = 8765, starter: int = 24) -> None:
     session = Session(work, partition, reviewer, starter)
     server = ThreadingHTTPServer(("127.0.0.1", port), handler(session))
+    session.port = server.server_address[1]
     print(f"Annotating {len(session.items)} {partition} regions as {reviewer}: open http://127.0.0.1:{port}/")
     print("Stop with Ctrl+C; every save is already on disk.")
     try:

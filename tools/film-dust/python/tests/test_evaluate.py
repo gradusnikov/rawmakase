@@ -37,8 +37,10 @@ def test_evaluation_counts_only_reviewed_regions(tmp_path):
     import pytest
     from PIL import Image
     from film_dust import crops
-    regions_dir = tmp_path / "regions"
+    regions_dir = tmp_path / "work" / "regions" / "validation"
     (regions_dir / "annotations").mkdir(parents=True)
+    (tmp_path / "work" / "canonical" / "f").mkdir(parents=True)
+    (tmp_path / "work" / "canonical" / "f" / "prepared.json").write_text('{"sha256": "x"}')
     regions = [{"id": f"f-{i}", "frame": "f", "x": 0, "y": 0, "size": 16, "stratum": "random"} for i in range(3)]
     (regions_dir / "regions.json").write_text(json.dumps({"regions": regions}))
     for r in regions:

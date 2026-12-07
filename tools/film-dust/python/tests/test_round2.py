@@ -477,6 +477,9 @@ def test_a_moved_region_needs_its_review_again(tmp_path):
     from film_dust import crops
     regions_dir = tmp_path / "work" / "regions" / "validation"
     (regions_dir / "annotations").mkdir(parents=True)
+    for frame in ("f", "replacement"):
+        (tmp_path / "work" / "canonical" / frame).mkdir(parents=True)
+        (tmp_path / "work" / "canonical" / frame / "prepared.json").write_text(json.dumps({"sha256": frame}))
     region = {"id": "f-random", "frame": "f", "x": 0, "y": 0, "size": 16, "stratum": "random"}
     (regions_dir / "regions.json").write_text(json.dumps({"regions": [region]}))
     Image.fromarray(np.zeros((16, 16), np.uint8)).save(regions_dir / "annotations" / "f-random.label.png")
@@ -674,3 +677,21 @@ def test_a_faithful_refill_is_not_charged_like_a_left_tail():
     # Pixel error can prefer leaving the tail; the low-frequency error doesn't.
     assert a["tail_lowfreq_abs_error"] < b["tail_lowfreq_abs_error"]
     assert a["core_px"] == 144 and a["tail_px"] == 28 * 28 - 144
+
+
+def test_a_review_without_its_source_stamp_is_unbound(tmp_path):
+    from PIL import Image
+    from film_dust import crops
+    regions_dir = tmp_path / "work" / "regions" / "validation"
+    (regions_dir / "annotations").mkdir(parents=True)
+    region = {"id": "f-random", "frame": "f", "x": 0, "y": 0, "size": 16, "stratum": "random"}
+    (regions_dir / "regions.json").write_text(json.dumps({"regions": [region]}))
+    Image.fromarray(np.zeros((16, 16), np.uint8)).save(regions_dir / "annotations" / "f-random.label.png")
+    with pytest.raises(SystemExit):
+        crops.mark_reviewed(regions_dir, ["f-random"], "tester")          # nothing to bind it to
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "f").mkdir(parents=True)
+    (elsewhere / "f" / "prepared.json").write_text('{"sha256": "x"}')
+    crops.mark_reviewed(regions_dir, ["f-random"], "tester", canonical_root=elsewhere)
+    assert crops.review_status(regions_dir, [region], canonical_root=elsewhere)["f-random"] == "reviewed"
+    assert crops.review_status(regions_dir, [region])["f-random"] == "unbound"

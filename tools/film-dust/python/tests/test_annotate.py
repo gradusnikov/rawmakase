@@ -109,6 +109,7 @@ def server(work):
     crops.make(split, path / "canonical", path / "regions" / "validation", "validation", 0)
     session = annotate.Session(path, "validation", "tester", starter=4)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), annotate.handler(session))
+    session.port = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", session
     httpd.shutdown()
@@ -118,6 +119,12 @@ def server(work):
 def get(url):
     with urllib.request.urlopen(url) as r:
         return r.read()
+
+
+def post(base, index, body, session, identity, token=None, headers=None):
+    req = urllib.request.Request(f"{base}/api/region/{index}/label?reviewed=1&identity={identity}", data=body,
+                                 method="POST", headers={"X-Annotate-Token": token or session.token, **(headers or {})})
+    return urllib.request.urlopen(req)
 
 
 def test_the_page_and_api_serve_a_region_and_save_its_review(server):
@@ -136,17 +143,82 @@ def test_the_page_and_api_serve_a_region_and_save_its_review(server):
 
     label = np.zeros(512 * 512, np.uint8)
     label[:100] = 1
-    req = urllib.request.Request(base + "/api/region/0/label?reviewed=1", data=label.tobytes(), method="POST")
-    assert json.loads(urllib.request.urlopen(req).read())["status"] == "reviewed"
+    assert json.loads(post(base, 0, label.tobytes(), session, meta["identity"]).read())["status"] == "reviewed"
     assert json.loads(get(base + "/api/queue"))[0]["status"] == "reviewed"
 
-    bad = urllib.request.Request(base + "/api/region/0/label", data=np.full(512 * 512, 7, np.uint8).tobytes(),
-                                 method="POST")
     with pytest.raises(urllib.error.HTTPError) as e:
-        urllib.request.urlopen(bad)
+        post(base, 0, np.full(512 * 512, 7, np.uint8).tobytes(), session, meta["identity"])
     assert e.value.code == 400
     assert json.loads(get(base + "/api/queue"))[0]["status"] == "reviewed"   # the refused save changed nothing
     with pytest.raises(urllib.error.HTTPError):
         get(base + "/api/region/99/meta")
     mask = get(base + "/api/region/0/grow?x=200&y=200&tolerance=0.3")
     assert len(mask) == 512 * 512
+
+
+
+def test_writes_need_the_token_this_host_and_the_shown_identity(server, work):
+    base, session = server
+    path, _ = work
+    meta = json.loads(get(base + "/api/region/0/meta"))
+    body = np.zeros(512 * 512, np.uint8).tobytes()
+    for kwargs in ({"token": "guess"},                                         # another origin's page
+                   {"headers": {"Origin": "http://127.0.0.1:9999"}},          # a page of another port
+                   {"headers": {"Host": "evil.example:80"}}):                 # DNS rebinding
+        with pytest.raises(urllib.error.HTTPError) as e:
+            post(base, 0, body, session, meta["identity"], **kwargs)
+        assert e.value.code == 403
+    # The source refreshed after the page loaded the region: the save is refused.
+    r0 = session.item(0)
+    (path / "canonical" / r0["frame"] / "prepared.json").write_text(json.dumps({"sha256": "refreshed"}))
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(base, 0, body, session, meta["identity"])
+    assert e.value.code == 409
+    assert json.loads(get(base + "/api/queue"))[0]["status"] == "unreviewed"
+    # A body of the wrong size is refused before it is read.
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(base, 0, body[:10], session, json.loads(get(base + "/api/region/0/meta"))["identity"])
+    assert e.value.code == 400
+    assert not (path / "regions" / "validation" / "annotations" / "reviewed.json").exists()
+
+
+def test_the_page_never_applies_an_action_to_the_wrong_region(server):
+    """In a browser: a double Enter reviews one region only, and a grow answered after the
+    region changed is dropped."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    base, session = server
+    # A dark speck under region 1's centre, for its grow to find.
+    r1 = session.item(1)
+    f = session.work / "canonical" / r1["frame"] / "intensity.npy"
+    img = np.load(f)
+    yy, xx = np.mgrid[:img.shape[0], :img.shape[1]]
+    img[np.hypot(yy - r1["y"] - 256, xx - r1["x"] - 256) < 6] = 0.05
+    np.save(f, img)
+    posts = []
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:  # no browser installed here
+            pytest.skip(str(e))
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
+        page.goto(base + "/")
+        page.wait_for_function("S.meta !== null && S.index === 0")
+        page.keyboard.press("Enter")
+        page.keyboard.press("Enter")              # before region 1 has loaded
+        page.wait_for_function("S.index === 1 && !S.busy")
+        page.wait_for_timeout(300)
+        assert len(posts) == 1 and "/region/0/" in posts[0]
+        # A grow here paints something (so the check below means something)...
+        page.evaluate("growAt(256, 256)")
+        page.wait_for_function("S.label.some(v => v)")
+        page.keyboard.press("z")
+        page.evaluate("S.dirty = false")
+        # ...but delayed, asked on region 1 and answered after moving to region 2, it is dropped.
+        page.route("**/grow*", lambda route: (page.wait_for_timeout(600), route.continue_()))
+        page.evaluate("growAt(256, 256).catch(() => {})")
+        page.keyboard.press("n")
+        page.wait_for_function("S.index === 2 && !S.busy")
+        page.wait_for_timeout(1200)
+        assert page.evaluate("S.dirty") is False and page.evaluate("S.label.every(v => v === 0)")
+        browser.close()

@@ -167,16 +167,19 @@ def check_label(path: Path, size: int) -> np.ndarray:
     return label
 
 
-def region_identity(regions_dir: Path, region: dict) -> dict:
+def region_identity(regions_dir: Path, region: dict, canonical_root: Path | None = None) -> dict:
     """What a review was of: the region's definition and its frame's prepared source (the
     `prepared.json` stamp: the file's digest and mode), so a moved region or a refreshed
-    source asks for the review again."""
-    stamp = regions_dir.parent.parent / "canonical" / region["frame"] / "prepared.json"
+    source asks for the review again. The canonical data is `WORK/canonical` for regions
+    in `WORK/regions/PARTITION` unless `canonical_root` says otherwise; `source` is None
+    when there is no stamp, and such a review is unbound (`review_status`)."""
+    root = canonical_root or regions_dir.parent.parent / "canonical"
+    stamp = root / region["frame"] / "prepared.json"
     source = json.loads(stamp.read_text()) if stamp.exists() else None
     return {"region": {k: region[k] for k in ("id", "frame", "x", "y", "size", "stratum")}, "source": source}
 
 
-def mark_reviewed(regions_dir: Path, ids: list[str], reviewer: str) -> dict:
+def mark_reviewed(regions_dir: Path, ids: list[str], reviewer: str, canonical_root: Path | None = None) -> dict:
     """Records each region of `ids` as completely reviewed: its label image checked and its
     digest kept, so a later edit makes it unreviewed again. An untouched template counts as
     clean film only once someone marks it reviewed."""
@@ -192,16 +195,25 @@ def mark_reviewed(regions_dir: Path, ids: list[str], reviewer: str) -> dict:
             check_label(label, regions[rid]["size"])
         except ValueError as e:
             raise SystemExit(str(e))
+        identity = region_identity(regions_dir, regions[rid], canonical_root)
+        if identity["source"] is None:
+            raise SystemExit(f"{rid}: its frame has no prepared.json stamp, so a review couldn't be bound to "
+                             f"the source it was of; prepare the frame first")
         record[rid] = {"sha256": label_digest(label), "reviewer": reviewer,
-                       "reviewed": dt.datetime.now().isoformat(timespec="seconds"),
-                       **region_identity(regions_dir, regions[rid])}
-    path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+                       "reviewed": dt.datetime.now().isoformat(timespec="seconds"), **identity}
+    # Replaced whole, never left half-written.
+    import os
+    tmp = path.with_name(path.name + ".partial")
+    tmp.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, path)
     return record
 
 
-def review_status(regions_dir: Path, regions: list[dict]) -> dict:
+def review_status(regions_dir: Path, regions: list[dict], canonical_root: Path | None = None) -> dict:
     """Each region's state: `reviewed`, `unreviewed` (never marked), `changed` (edited after
-    it was marked) or `invalid` (missing, wrong size or values)."""
+    it was marked, or its region or source changed), `unbound` (its frame's source stamp
+    can't be found, so the review can't be checked against it) or `invalid` (missing,
+    wrong size or values)."""
     path = regions_dir / "annotations" / REVIEWED
     record = json.loads(path.read_text()) if path.exists() else {}
     status = {}
@@ -213,10 +225,13 @@ def review_status(regions_dir: Path, regions: list[dict]) -> dict:
             status[r["id"]] = "invalid"
             continue
         entry = record.get(r["id"])
+        identity = region_identity(regions_dir, r, canonical_root)
         if entry is None:
             status[r["id"]] = "unreviewed"
+        elif identity["source"] is None:
+            status[r["id"]] = "unbound"
         elif entry["sha256"] != label_digest(label) or \
-                {k: entry.get(k) for k in ("region", "source")} != region_identity(regions_dir, r):
+                {k: entry.get(k) for k in ("region", "source")} != identity:
             status[r["id"]] = "changed"
         else:
             status[r["id"]] = "reviewed"
