@@ -1,0 +1,195 @@
+"""Dust masks from RGB+IR scans: heal a frame where infrared finds candidates, then read
+the dust's visible attenuation as 1 - original / healed (both scanner-linear, the
+network's input definition: the mean of the three channels). Experimental; nothing here
+is trusted until calibrated:
+
+- registration: infrared candidates are moved onto the visible by the frame's measured
+  offset and widened by its uncertainty; a frame whose offset rests on too few windows,
+  or whose windows disagree, is quarantined;
+- sham repairs: dust-shaped requests healed on infrared-clean film give the estimator's
+  null distribution (all of it healer error), by transmission and texture, from which
+  the thresholds come;
+- injected dust: known attenuation (FILM-AA training shapes) added to clean film and
+  healed as above, to measure the estimate's bias and how well thresholded masks
+  recover the truth.
+
+For an occluder of attenuation a on clean transmission C, with a healed estimate off by a
+fraction e: O = (1 - a) C, H = (1 + e) C, so the estimate is (a + e) / (1 + e): healer
+error reads as attenuation, which is why the null distribution sets the threshold.
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from scipy import ndimage
+
+ESTIMATOR_VERSION = 1
+CROP = 512
+SMOOTH_SIGMA = 1.0
+# A registration is trusted with at least this many measured windows agreeing within
+# this many pixels of their median.
+MIN_WINDOWS = 3
+MAX_SPREAD = 1.0
+
+
+def registration_quality(record: dict) -> dict:
+    """The frame's offset (infrared onto visible), the measured windows' largest distance
+    from it, and whether it is trusted."""
+    windows = [w for w in record.get("windows", []) if "dy" in w]
+    shift = record.get("shift")
+    if not windows or shift is None:
+        return {"shift": None, "windows": len(windows), "spread": None, "reliable": False}
+    spread = max(float(np.hypot(w["dy"] - shift[0], w["dx"] - shift[1])) for w in windows)
+    return {"shift": [float(shift[0]), float(shift[1])], "windows": len(windows), "spread": spread,
+            "reliable": len(windows) >= MIN_WINDOWS and spread <= MAX_SPREAD}
+
+
+def registered(mask: np.ndarray, quality: dict) -> np.ndarray:
+    """An infrared mask moved onto the visible (by the offset rounded to whole pixels) and
+    widened by the rounding and the offset's uncertainty."""
+    dy, dx = quality["shift"]
+    iy, ix = int(round(dy)), int(round(dx))
+    out = np.zeros_like(mask, bool)
+    h, w = mask.shape
+    src = mask[max(0, -iy):h - max(0, iy), max(0, -ix):w - max(0, ix)]
+    out[max(0, iy):max(0, iy) + src.shape[0], max(0, ix):max(0, ix) + src.shape[1]] = src
+    grow = int(np.ceil(quality["spread"] + 0.5))
+    return ndimage.binary_dilation(out, iterations=grow) if grow else out
+
+
+def estimate(original: np.ndarray, healed: np.ndarray, saturation: float = 0.98) -> tuple[np.ndarray, np.ndarray]:
+    """The signed attenuation estimate 1 - mean(O) / mean(H) (H×W×3 inputs), lightly
+    smoothed over valid pixels only; and the validity mask (a healed level well above
+    zero, no clipped channel). Signed: negative values (the original brighter than its
+    fill) are healer error too, and are kept as evidence."""
+    o = np.asarray(original, np.float64).mean(-1)
+    h = np.asarray(healed, np.float64).mean(-1)
+    valid = (h > 1e-3) & np.isfinite(o) & np.isfinite(h) & (np.asarray(original).max(-1) < saturation)
+    a = np.where(valid, 1 - o / np.where(valid, h, 1), 0.0)
+    w = ndimage.gaussian_filter(valid.astype(np.float64), SMOOTH_SIGMA)
+    smooth = ndimage.gaussian_filter(a, SMOOTH_SIGMA) / np.maximum(w, 1e-9)
+    return np.where(valid, smooth, np.nan), valid
+
+
+def strata(original: np.ndarray, where: np.ndarray) -> tuple[str, str]:
+    """A request's transmission and texture classes, from the original around it: mean
+    level (dark < 0.15 ≤ mid < 0.45 ≤ bright) and the relative deviation of the
+    surrounding film (flat < 0.06 ≤ textured)."""
+    lum = np.asarray(original, np.float64).mean(-1)
+    ring = ndimage.binary_dilation(where, iterations=12) & ~ndimage.binary_dilation(where, iterations=4)
+    level = float(lum[ring].mean())
+    texture = float(lum[ring].std() / max(level, 1e-6))
+    return ("dark" if level < 0.15 else "mid" if level < 0.45 else "bright",
+            "flat" if texture < 0.06 else "textured")
+
+
+def shapes(rng: np.random.Generator, n: int, size: int) -> np.ndarray:
+    """`n` dust-like requests (discs 2–15 px across, strands 1–3 px wide and up to 40 px
+    long) at random, apart, on a `size` square."""
+    out = np.zeros((size, size), bool)
+    yy, xx = np.mgrid[:size, :size]
+    for _ in range(n):
+        for _ in range(50):
+            cy, cx = rng.integers(40, size - 40, 2)
+            if not out[cy - 30:cy + 30, cx - 30:cx + 30].any():
+                break
+        if rng.random() < 0.7:
+            r = rng.uniform(1, 7.5)
+            out |= np.hypot(yy - cy, xx - cx) <= r
+        else:
+            ang, length, width = rng.uniform(0, np.pi), rng.uniform(10, 40), rng.uniform(1, 3)
+            d = np.abs((yy - cy) * np.cos(ang) - (xx - cx) * np.sin(ang))
+            t = np.abs((yy - cy) * np.sin(ang) + (xx - cx) * np.cos(ang))
+            out |= (d <= width / 2) & (t <= length / 2)
+    return out
+
+
+def heal_crop(crop: np.ndarray, request: np.ndarray, dilation: int = 3) -> tuple[np.ndarray, np.ndarray, dict]:
+    """The native healer on an H×W×3 crop, the whole crop as film, nothing refused."""
+    from .repairbench import heal
+    with tempfile.TemporaryDirectory() as t:
+        return heal(np.asarray(crop, np.float32), request.astype(np.float32), Path(t), threshold=0.5,
+                    dilation=dilation, max_coverage=1.0)
+
+
+def sham(crop: np.ndarray, request: np.ndarray) -> list[dict]:
+    """Heals dust-shaped requests on clean film and reports, per request, its strata and
+    the estimate inside it (all healer error: there is no dust)."""
+    healed, repaired, outcome = heal_crop(crop, request)
+    a, valid = estimate(crop, healed)
+    lab, n = ndimage.label(request)
+    rows = []
+    for k in range(1, n + 1):
+        where = (lab == k) & valid
+        if where.sum() < 3:
+            continue
+        level, texture = strata(crop, lab == k)
+        v = a[where]
+        rows.append({"level": level, "texture": texture, "pixels": int(where.sum()),
+                     "max": float(v.max()), "mean": float(v.mean()), "p95": float(np.percentile(v, 95))})
+    return rows
+
+
+def inject(crop: np.ndarray, attenuation: np.ndarray, threshold: float) -> dict:
+    """Adds known attenuation to clean film, heals it as the extraction would (the
+    request: the attenuation's support, widened), and compares the estimate with the
+    truth: mean bias inside the support, and the overlap of the thresholded estimate with
+    the true mask (attenuation above the same threshold)."""
+    damaged = np.asarray(crop, np.float64) * (1 - attenuation[..., None])
+    request = ndimage.binary_dilation(attenuation > 0.02, iterations=2)
+    healed, _, outcome = heal_crop(damaged, request)
+    a, valid = estimate(damaged, healed)
+    support = (attenuation > 0.02) & valid
+    truth = (attenuation >= threshold) & valid
+    found = (np.nan_to_num(a) >= threshold) & request & valid
+    inter, union = (truth & found).sum(), (truth | found).sum()
+    level, texture = strata(crop, attenuation > 0.02)
+    return {"level": level, "texture": texture, "support_px": int(support.sum()),
+            "bias": float((a[support] - attenuation[support]).mean()) if support.any() else None,
+            "abs_error": float(np.abs(a[support] - attenuation[support]).mean()) if support.any() else None,
+            "true_px": int(truth.sum()), "found_px": int(found.sum()),
+            "iou": float(inter / union) if union else None,
+            "recall": float(inter / truth.sum()) if truth.sum() else None,
+            "precision": float(inter / found.sum()) if found.sum() else None,
+            "outcome": outcome}
+
+
+def thresholds(rows: list[dict], quantile: float = 0.999) -> dict:
+    """Per (level, texture) stratum, the `quantile` of sham requests' largest estimates:
+    a threshold that clean film exceeds in about 1 - quantile of requests."""
+    out = {}
+    for key in sorted({(r["level"], r["texture"]) for r in rows}):
+        v = np.array([r["max"] for r in rows if (r["level"], r["texture"]) == key])
+        out["/".join(key)] = {"requests": int(len(v)), "threshold": float(np.quantile(v, quantile)),
+                              "median_max": float(np.median(v))}
+    return out
+
+
+def clean_boxes(candidates: np.ndarray, film: tuple[int, int, int, int], rng: np.random.Generator,
+                count: int, margin: int = 40) -> list[tuple[int, int]]:
+    """Top-left corners of up to `count` crops inside `film` (x0, y0, x1, y1) holding no
+    (registered, widened) infrared candidate within `margin` pixels."""
+    x0, y0, x1, y1 = film
+    near = ndimage.binary_dilation(candidates[::4, ::4], iterations=max(1, margin // 4))
+    out = []
+    for _ in range(count * 40):
+        x = int(rng.integers(x0, x1 - CROP))
+        y = int(rng.integers(y0, y1 - CROP))
+        if near[y // 4:(y + CROP) // 4 + 1, x // 4:(x + CROP) // 4 + 1].any():
+            continue
+        if any(abs(x - a) < CROP and abs(y - b) < CROP for a, b in out):
+            continue
+        out.append((x, y))
+        if len(out) == count:
+            break
+    return out
+
+
+def write(path: Path, doc: dict) -> None:
+    import os
+    tmp = path.with_name(path.name + ".partial")
+    tmp.write_text(json.dumps(doc, indent=1) + "\n")
+    os.replace(tmp, path)
