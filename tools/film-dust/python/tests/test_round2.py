@@ -605,3 +605,72 @@ def test_generation_validates_even_with_a_warm_model_cache():
     for bad in (replace(base, zero_defect_share=-0.1), replace(base, zero_grain_share=float("nan"))):
         with pytest.raises(SystemExit):
             synth.generate(0, 0, bad, [], None, "train")
+
+
+def _m(recall, precision, pos, gfp=100.0, clean=1.0):
+    dice = 2 * recall * precision / max(recall + precision, 1e-12)
+    return {"recall": recall, "precision": precision, "dice": dice, "positive_px": pos,
+            "grain_fp_per_mp": gfp, "clean_megapixels": clean}
+
+
+def test_macro_selection_counts_each_primary_set_once():
+    from film_dust import train
+    metrics = {"strata": {"a": _m(0.8, 0.8, 1000), "b": _m(0.6, 0.6, 1000), "stress": _m(0.95, 0.95, 50000),
+                          "grain": _m(0, 0, 0)}}
+    assert abs(train.selection_score(metrics, ["a", "b", "grain"], "macro") - 0.7) < 1e-9
+    # Pooled over primary sets only: the crowded stress set doesn't enter.
+    assert abs(train.selection_score(metrics, ["a", "b"], "dice") - 0.7) < 1e-9
+
+
+def test_per_set_guards_catch_a_regression_the_pooled_score_hides():
+    from film_dust import train
+    base = {**_m(0.7, 0.8, 3000), "strata": {"a": _m(0.7, 0.8, 1000), "stress": _m(0.2, 0.9, 2000),
+                                             "grain": _m(0, 0, 0, gfp=400.0)}}
+    now = {**_m(0.8, 0.8, 3000), "strata": {"a": _m(0.7, 0.6, 1000), "stress": _m(0.9, 0.9, 2000),
+                                            "grain": _m(0, 0, 0, gfp=900.0)}}
+    guard = {"recall_drop": 0.05, "per_set": {"recall_drop": 0.05, "precision_drop": 0.05, "grain_fp_factor": 1.25}}
+    fails = train.guard_failures(now, base, guard)
+    assert "a precision" in fails and "grain grain false positives" in fails
+    assert not train.guard_failures(now, base, {"recall_drop": 0.05})       # the pooled guard alone passes it
+    assert train.guard_failures(now, None, guard) == []                    # no initial model: nothing to compare
+
+
+def test_a_fine_tune_must_state_its_guard(tmp_path):
+    torch = pytest.importorskip("torch")
+    from film_dust import train
+    from film_dust.model import build
+    cfg = synth.SynthConfig(size=64, zero_defect_share=0.0)
+    synth.run(tmp_path / "tr", 2, 1, cfg, "train", [], None)
+    synth.run(tmp_path / "va", 2, 1, cfg, "validation", [], None)
+    torch.save({"model": build({"base": 4, "depth": 2}).state_dict(), "meta": {}}, tmp_path / "init.pt")
+    run = {"seed": 0, "out": "runs/x", "model": {"base": 4, "depth": 2}, "workers": 0, "crop": 32, "batch": 2,
+           "steps": 2, "lr": 1e-3, "init": "init.pt", "data": {"synthetic": ["tr"], "mix": {"synthetic": 1, "ir": 0}},
+           "validation": {"synthetic": ["va"], "every": 2, "patience": None, "select": "macro"}}
+    (tmp_path / "run.json").write_text(json.dumps(run))
+    with pytest.raises(SystemExit):
+        train.train(tmp_path / "run.json")
+    run["validation"]["guard"] = None
+    (tmp_path / "run.json").write_text(json.dumps(run))
+    summary = train.train(tmp_path / "run.json")
+    assert summary["history"][-1]["guard_passed"] and "selection_score" in summary["history"][-1]
+
+
+def test_a_faithful_refill_is_not_charged_like_a_left_tail():
+    from film_dust import repairbench
+    rng = np.random.default_rng(0)
+    clean = 0.5 * np.exp(rng.normal(0, 0.05, (128, 128)))
+    coverage = np.zeros((128, 128))
+    coverage[50:78, 50:78] = 0.1                 # faint tail
+    coverage[58:70, 58:70] = 0.9                 # core
+    damaged = clean * (1 - coverage)
+    support = coverage > 0.02
+    refill = damaged.copy()
+    refill[support] = 0.5 * np.exp(rng.normal(0, 0.05, int(support.sum())))   # other grain, right level
+    core_only = damaged.copy()
+    core = coverage >= 0.25
+    core_only[core] = refill[core]               # the tail left as it was
+    a = repairbench.measure(clean, damaged, refill, support, support, coverage=coverage)
+    b = repairbench.measure(clean, damaged, core_only, support, support, coverage=coverage)
+    # Pixel error can prefer leaving the tail; the low-frequency error doesn't.
+    assert a["tail_lowfreq_abs_error"] < b["tail_lowfreq_abs_error"]
+    assert a["core_px"] == 144 and a["tail_px"] == 28 * 28 - 144

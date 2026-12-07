@@ -16,8 +16,14 @@ Config (JSON):
               "ir_crops": {"positive": 0.5, "clean": 0.25, "hard": 0.25}},
      "augment": {"exposure": [0.8, 1.25]},
      "validation": {"synthetic": ["synth/validation"], "every": 250, "patience": 6,
-                    "select": "dice", "guard": {"recall_drop": 0.05, "grain_fp_per_mp": null,
-                                                "grain_fp_factor": 1.25}}}
+                    "primary": ["synth/validation"], "select": "macro",
+                    "guard": {"recall_drop": 0.05, "grain_fp_per_mp": null, "grain_fp_factor": 1.25,
+                              "per_set": {"recall_drop": 0.05, "precision_drop": 0.05,
+                                          "grain_fp_factor": 1.25}}}}
+
+`select` "macro" chooses by the mean dice of the `primary` sets holding defects (each set
+once); a metric name ("dice") pools it over the primary sets. Sets outside `primary` are
+reported, never selected on. With `init`, `guard` is required (null opts out explicitly).
 """
 from __future__ import annotations
 
@@ -251,7 +257,63 @@ def evaluate_synthetic(model, dirs: list[Path], device, threshold: float = 0.5) 
     recall = tp / max(tp + fn, 1)
     precision = tp / max(tp + fp, 1)
     return {"recall": recall, "precision": precision, "dice": 2 * tp / max(2 * tp + fp + fn, 1),
-            "grain_fp_per_mp": fp_clean / max(clean_px, 1) * 1e6, "clean_megapixels": clean_px / 1e6}
+            "grain_fp_per_mp": fp_clean / max(clean_px, 1) * 1e6, "clean_megapixels": clean_px / 1e6,
+            "positive_px": tp + fn}
+
+
+def evaluate_sets(model, names: list[str], dirs: list[Path], device) -> dict:
+    """Pooled metrics over every set, and each set's own under "strata"."""
+    pooled = evaluate_synthetic(model, dirs, device)
+    pooled["strata"] = {n: evaluate_synthetic(model, [d], device) for n, d in zip(names, dirs)}
+    return pooled
+
+
+def selection_score(metrics: dict, primary: list[str], select: str) -> float:
+    """The score a checkpoint is chosen by: "macro", the mean dice of the primary sets that
+    hold defects (each set counts once, however many defect pixels it has, so a crowded
+    stress set can't dominate); or a pooled metric's name ("dice"), pooled over the primary
+    sets' defect pixels."""
+    sets = [metrics["strata"][n] for n in primary]
+    if select == "macro":
+        with_defects = [m["dice"] for m in sets if m["positive_px"] > 0]
+        return float(np.mean(with_defects)) if with_defects else -np.inf
+    if select == "dice" and len(primary) < len(metrics["strata"]):
+        tp = sum(m["recall"] * m["positive_px"] for m in sets)
+        pos = sum(m["positive_px"] for m in sets)
+        pred = sum(m["recall"] * m["positive_px"] / max(m["precision"], 1e-12) for m in sets if m["precision"] > 0)
+        return 2 * tp / max(pos + pred, 1e-12)
+    return metrics[select]
+
+
+def guard_failures(metrics: dict, baseline: dict | None, guard: dict | None) -> list[str]:
+    """What keeps a checkpoint from being eligible, against the initial model: the pooled
+    bounds (`recall_drop`, `grain_fp_per_mp`, `grain_fp_factor`) and, under "per_set", the
+    same per validation set (`recall_drop`, `precision_drop`, `grain_fp_factor`), so a gain
+    on one set can't hide a regression on another. Empty when eligible."""
+    if baseline is None or not guard:
+        return []
+    out = []
+    if guard.get("recall_drop") is not None and metrics["recall"] < baseline["recall"] - guard["recall_drop"]:
+        out.append("pooled recall")
+    if guard.get("grain_fp_per_mp") is not None and metrics["grain_fp_per_mp"] > guard["grain_fp_per_mp"]:
+        out.append("pooled grain false positives (absolute)")
+    if guard.get("grain_fp_factor") is not None and \
+            metrics["grain_fp_per_mp"] > baseline["grain_fp_per_mp"] * guard["grain_fp_factor"] + 1.0:
+        out.append("pooled grain false positives")
+    per = guard.get("per_set") or {}
+    for name, m in metrics.get("strata", {}).items():
+        b = baseline.get("strata", {}).get(name)
+        if b is None:
+            continue
+        if b["positive_px"] > 0:
+            if per.get("recall_drop") is not None and m["recall"] < b["recall"] - per["recall_drop"]:
+                out.append(f"{name} recall")
+            if per.get("precision_drop") is not None and m["precision"] < b["precision"] - per["precision_drop"]:
+                out.append(f"{name} precision")
+        if per.get("grain_fp_factor") is not None and b["clean_megapixels"] > 0 and \
+                m["grain_fp_per_mp"] > b["grain_fp_per_mp"] * per["grain_fp_factor"] + 1.0:
+            out.append(f"{name} grain false positives")
+    return out
 
 
 def train(config_path: Path) -> dict:
@@ -290,6 +352,18 @@ def train(config_path: Path) -> dict:
     weights /= weights.sum()
     val = cfg.get("validation", {})
     val_dirs = [base / d for d in val.get("synthetic", [])]
+    val_names = list(val.get("synthetic", []))
+    # The sets that choose the checkpoint; the rest (stress sets, say) are only reported.
+    primary = list(val.get("primary", val_names))
+    if set(primary) - set(val_names):
+        raise SystemExit(f"validation.primary names sets not in validation.synthetic: {sorted(set(primary) - set(val_names))}")
+    if val.get("select", "dice") not in ("macro", "dice", "recall", "precision"):
+        raise SystemExit(f"validation.select must be macro, dice, recall or precision, not {val.get('select')}")
+    # A fine-tune is judged against its initial model, so it must say how: a guard, or
+    # `"guard": null` to opt out deliberately (recorded in run.json). Never silently none.
+    if cfg.get("init") and val_dirs and "guard" not in val:
+        raise SystemExit("a run with `init` needs validation.guard (or \"guard\": null to opt out)")
+    guard = val.get("guard")
     meta = {
         "data": data_identity(cfg, base),
         "code_revision": code_revision(), "code": code_digest(),
@@ -300,9 +374,10 @@ def train(config_path: Path) -> dict:
         "split_sha256": file_sha(base / data["ir"]["split"]) if data.get("ir", {}).get("split") and (base / data["ir"]["split"]).exists() else None,
         "init": init_meta, "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "selection": val.get("select", "dice"), "patience": val.get("patience", 6),
+        "primary": primary, "guard": guard,
     }
     (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
-    baseline = evaluate_synthetic(model, val_dirs, device) if (init_meta and val_dirs) else None
+    baseline = evaluate_sets(model, val_names, val_dirs, device) if (init_meta and val_dirs) else None
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 1e-3)), weight_decay=1e-4)
     # Cosine decay to `lr_min_ratio` of the rate over the step budget; "constant" keeps it.
     schedule = cfg.get("schedule", "cosine")
@@ -313,7 +388,6 @@ def train(config_path: Path) -> dict:
     steps, every = int(cfg.get("steps", 4000)), int(val.get("every", 250))
     exposure = cfg.get("augment", {}).get("exposure")
     best, best_score, bad, history = None, -np.inf, 0, []
-    guard = val.get("guard", {})
     workers = int(cfg.get("workers", 8))
     meta["workers"] = workers
     stream = torch.utils.data.DataLoader(
@@ -331,23 +405,15 @@ def train(config_path: Path) -> dict:
         if sched is not None:
             sched.step()
         if step % every == 0 or step == steps:
-            metrics = evaluate_synthetic(model, val_dirs, device) if val_dirs else {"dice": -float(loss)}
             # Each validation set (a stratum: procedural, exemplar, grain-only, per domain) is
             # also reported on its own, so a pooled score can't hide a stratum's regression.
-            if len(val_dirs) > 1:
-                metrics["strata"] = {name: evaluate_synthetic(model, [d], device)
-                                     for name, d in zip(val.get("synthetic", []), val_dirs)}
+            metrics = evaluate_sets(model, val_names, val_dirs, device) if val_dirs else {"dice": -float(loss)}
             metrics.update({"step": step, "loss": loss.item()})
-            passed = True
-            if baseline is not None and guard.get("recall_drop") is not None:
-                passed &= metrics["recall"] >= baseline["recall"] - guard["recall_drop"]
-            if baseline is not None and guard.get("grain_fp_per_mp") is not None:
-                passed &= metrics["grain_fp_per_mp"] <= guard["grain_fp_per_mp"]
-            if baseline is not None and guard.get("grain_fp_factor") is not None:
-                # Relative to the initial model, with one false pixel per megapixel of
-                # slack so a baseline of zero doesn't forbid every change.
-                passed &= metrics["grain_fp_per_mp"] <= baseline["grain_fp_per_mp"] * guard["grain_fp_factor"] + 1.0
-            metrics["guard_passed"] = passed
+            failures = guard_failures(metrics, baseline, guard)
+            passed = not failures
+            metrics["guard_passed"], metrics["guard_failures"] = passed, failures
+            if val_dirs:
+                metrics["selection_score"] = selection_score(metrics, primary, meta["selection"])
             history.append(metrics)
             # Every validated checkpoint is kept, with its synthetic metrics and guard result, so
             # the final choice can be made on real validation regions among eligible ones
@@ -355,7 +421,7 @@ def train(config_path: Path) -> dict:
             (out / "checkpoints").mkdir(exist_ok=True)
             torch.save({"model": model.state_dict(), "config": cfg, "meta": {**meta, "metrics": metrics, "baseline": baseline}},
                        out / "checkpoints" / f"step_{step:06d}.pt")
-            score = metrics[meta["selection"]] if passed else -np.inf
+            score = metrics.get("selection_score", metrics.get("dice")) if passed else -np.inf
             if score > best_score:
                 best_score, bad, best = score, 0, metrics
                 torch.save({"model": model.state_dict(), "config": cfg,

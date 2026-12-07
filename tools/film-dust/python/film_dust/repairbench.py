@@ -20,6 +20,10 @@ Measured against the clean twin, in the samples' own scanner-linear values:
 - false repairs: requested pixels and components on clean film (no support within 3 px
   and outside the visible damage extent);
 - damage extent left: visible damage outside the requested mask, and its residual error;
+- core (coverage >= 0.25) and faint-tail errors apart, and a low-frequency (grain-averaged)
+  error: pixel error against the clean twin's own grain charges a faithful refill as much as
+  an unrepaired faint tail, so the pixel error alone favours masks that leave tails;
+- the healer's share of regions filled by diffusion rather than from a donor;
 - grain: the detrended residual's deviation in repaired clean-reference pixels, healed
   against clean (1 means the healed texture is as grainy as the film around it).
 
@@ -62,10 +66,19 @@ def heal(damaged: np.ndarray, confidence: np.ndarray, tmp: Path, **repair) -> tu
 # The visible damage extent: where the damaged twin differs from the clean one by more than
 # this share of the clean value (both share their noise, so the difference is the damage).
 EXTENT_RELATIVE = 0.01
+# The core of a defect: coverage at least this (its faint tail is the rest of the support).
+CORE_COVERAGE = 0.25
+# The low-frequency residual's blur: wide enough to average the grain away, so a repair
+# that fills a defect with different but faithful grain isn't charged for it.
+LOWFREQ_SIGMA = 3.0
 
 
-def measure(clean, damaged, healed, support, requested, refused: bool = False) -> dict:
+def measure(clean, damaged, healed, support, requested, refused: bool = False, coverage=None) -> dict:
     err = np.abs(healed.astype(np.float64) - clean)
+    # Pixel error against the clean twin's own grain charges a faithful refill (different
+    # grain) as much as an unrepaired faint tail, which favours masks that leave tails alone.
+    # So the error is also given split into core and tail, and low-pass filtered.
+    lowfreq = np.abs(ndimage.gaussian_filter(healed.astype(np.float64) - clean, LOWFREQ_SIGMA))
     band = requested & ~support
     # Visible damage: where the twins differ by more than EXTENT_RELATIVE of the clean
     # value (they share their noise, so the difference is the damage alone). A repair
@@ -79,7 +92,15 @@ def measure(clean, damaged, healed, support, requested, refused: bool = False) -
         "outside_changed_px": int((np.abs(healed - damaged) > 1e-7)[~requested].sum()),
         "requested_px": int(requested.sum()), "false_px": int(false.sum()),
         "false_components": int(ndimage.label(false)[1]),
+        "support_lowfreq_abs_error": float(lowfreq[support].sum()),
     }
+    if coverage is not None:
+        core = support & (coverage >= CORE_COVERAGE)
+        tail = support & ~core
+        out.update(core_px=int(core.sum()), core_abs_error=float(err[core].sum()),
+                   core_lowfreq_abs_error=float(lowfreq[core].sum()),
+                   tail_px=int(tail.sum()), tail_abs_error=float(err[tail].sum()),
+                   tail_lowfreq_abs_error=float(lowfreq[tail].sum()))
     # Damage left outside the request: the halo of a broad soft defect a tight mask misses
     # leaves a ring there after healing.
     left = extent & ~requested
@@ -107,21 +128,21 @@ def bench(samples: list[Path], pack: Path | None, runtime: Path | None, threshol
             clean, damaged, coverage = d["clean"].astype(np.float64), d["damaged"], d["coverage"]
             support = coverage > IGNORE_LEVEL
             row = {"sample": path.name}
-            row["none"] = measure(clean, damaged, damaged, support, np.zeros_like(support))
+            row["none"] = measure(clean, damaged, damaged, support, np.zeros_like(support), coverage=coverage)
             healed, req, outcome = heal(damaged, support.astype(np.float32), tmp, threshold=0.5, dilation=dilation,
                                         max_coverage=max_coverage)
-            row["oracle"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False)),
+            row["oracle"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False), coverage=coverage),
                              "outcome": outcome}
             extent = np.abs(damaged.astype(np.float64) - clean) > EXTENT_RELATIVE * np.abs(clean)
             healed, req, outcome = heal(damaged, extent.astype(np.float32), tmp, threshold=0.5, dilation=dilation,
                                         max_coverage=max_coverage)
-            row["extent"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False)),
+            row["extent"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False), coverage=coverage),
                              "outcome": outcome}
             if pack:
                 conf = native.run_tensor(pack, damaged, tiled=True, runtime=runtime)
                 healed, req, outcome = heal(damaged, conf, tmp, threshold=threshold, dilation=dilation,
                                             max_coverage=max_coverage)
-                row["predicted"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False)),
+                row["predicted"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False), coverage=coverage),
                                     "outcome": outcome}
             rows.append(row)
     summary = {}
@@ -129,6 +150,10 @@ def bench(samples: list[Path], pack: Path | None, runtime: Path | None, threshol
         t = lambda k: sum(r[c].get(k, 0) for r in rows)
         outs = [r[c].get("outcome", {}) for r in rows]
         grains = [r[c]["grain_ratio"] for r in rows if "grain_ratio" in r[c]]
+        fgrains = [r[c]["false_grain_ratio"] for r in rows if "false_grain_ratio" in r[c]]
+        donor = sum(o.get("from_donor", 0) for o in outs)
+        diffused = sum(o.get("diffused", 0) for o in outs)
+        regions = donor + diffused
         summary[c] = {
             "samples": len(rows), "support_px": t("support_px"),
             "support_mean_abs_error": t("support_abs_error") / max(t("support_px"), 1),
@@ -141,6 +166,15 @@ def bench(samples: list[Path], pack: Path | None, runtime: Path | None, threshol
             "unhealed_px": sum(o.get("unhealed_pixels", 0) for o in outs),
             "film_edge_px": sum(o.get("at_film_edge_pixels", 0) for o in outs),
             "grain_ratio_median": float(np.median(grains)) if grains else None, "grain_ratio_samples": len(grains),
+            "false_grain_ratio_median": float(np.median(fgrains)) if fgrains else None,
+            "false_grain_ratio_samples": len(fgrains),
+            "support_lowfreq_mean_abs_error": t("support_lowfreq_abs_error") / max(t("support_px"), 1),
+            "core_px": t("core_px"), "core_mean_abs_error": t("core_abs_error") / max(t("core_px"), 1),
+            "core_lowfreq_mean_abs_error": t("core_lowfreq_abs_error") / max(t("core_px"), 1),
+            "tail_px": t("tail_px"), "tail_mean_abs_error": t("tail_abs_error") / max(t("tail_px"), 1),
+            "tail_lowfreq_mean_abs_error": t("tail_lowfreq_abs_error") / max(t("tail_px"), 1),
+            "healed_regions": regions, "donor_regions": donor, "diffused_regions": diffused,
+            "diffused_share": diffused / max(regions, 1),
         }
     return {"conditions": summary, "threshold": threshold, "dilation": dilation, "max_coverage": max_coverage,
             "pack": str(pack) if pack else None, "film_region": "whole crop (not a physical film edge)", "rows": rows}
