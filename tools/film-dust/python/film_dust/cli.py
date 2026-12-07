@@ -4,7 +4,8 @@
     film-dust-data prepare --inventory WORK/inventory.json --work WORK
     film-dust-data split --inventory WORK/inventory.json --out WORK/split.json [--groups groups.json]
     film-dust-data label --work WORK [--review-dir WORK/review]
-    film-dust-data crops --work WORK --partition validation|test
+    film-dust-data crops --work WORK --partition validation|test [--extend]
+    film-dust-data annotate --work WORK --partition validation|test --reviewer NAME
     film-dust-data synthesize --out WORK/synth/train --partition train --count N
     film-dust-train --config FILE
     film-dust-export CHECKPOINT --out PACK
@@ -65,6 +66,15 @@ def data_main(argv=None):
     s.add_argument("--work", type=Path, required=True)
     s.add_argument("--partition", choices=("validation", "test"), required=True)
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--extend", action="store_true",
+                   help="add regions only for frames that have none yet (e.g. a newly added film kind); "
+                        "existing regions, labels and reviews stay as they are")
+    s = sub.add_parser("annotate", help="local annotation tool for the fixed regions (a page on 127.0.0.1)")
+    s.add_argument("--work", type=Path, required=True)
+    s.add_argument("--partition", choices=("validation", "test"), required=True)
+    s.add_argument("--reviewer", required=True)
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--starter", type=int, default=24, help="size of the roll-balanced starter queue")
     s = sub.add_parser("review", help="mark annotated regions as completely reviewed")
     s.add_argument("--work", type=Path, required=True)
     s.add_argument("--partition", choices=("validation", "test"), required=True)
@@ -190,8 +200,15 @@ def data_main(argv=None):
     elif a.command == "crops":
         from . import crops
         split_doc = json.loads((a.work / "split.json").read_text())
-        result = crops.make(split_doc, a.work / "canonical", a.work / "regions" / a.partition, a.partition, a.seed)
-        print(f"{len(result['regions'])} regions")
+        if a.extend:
+            result = crops.extend(split_doc, a.work / "canonical", a.work / "regions" / a.partition, a.partition)
+            print(f"{len(result['added'])} regions added, {len(result['regions'])} in all")
+        else:
+            result = crops.make(split_doc, a.work / "canonical", a.work / "regions" / a.partition, a.partition, a.seed)
+            print(f"{len(result['regions'])} regions")
+    elif a.command == "annotate":
+        from . import annotate
+        annotate.serve(a.work, a.partition, a.reviewer, a.port, a.starter)
     elif a.command == "review":
         from . import crops
         record = crops.mark_reviewed(a.work / "regions" / a.partition, a.regions, a.reviewer)

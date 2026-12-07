@@ -113,6 +113,40 @@ def make(split: dict, canonical_root: Path, out: Path, partition: str, seed: int
     return result
 
 
+def extend(split: dict, canonical_root: Path, out: Path, partition: str) -> dict:
+    """Regions for the frames of `partition` that have none yet (frames added to the split
+    after `make`, such as a new film kind), chosen by the same rule and the same seed. The
+    existing regions, their templates, labels and reviews are left exactly as they are; the
+    extension is recorded in `regions.json`."""
+    import datetime as dt
+    import os
+    path = out / "regions.json"
+    if not path.exists():
+        raise SystemExit(f"{path} does not exist: use `crops` to make the regions first")
+    doc = json.loads(path.read_text())
+    if doc["partition"] != partition:
+        raise SystemExit(f"{path} is for {doc['partition']}, not {partition}")
+    covered = {r["frame"] for r in doc["regions"]}
+    added = []
+    for frame_id, part in sorted(split["frames"].items()):
+        if part != partition or frame_id in covered:
+            continue
+        intensity = np.load(canonical_root / frame_id / "intensity.npy", mmap_mode="r")
+        chosen = select(frame_id, intensity, doc["seed"], doc["size"])
+        write_templates(chosen, intensity, out / "annotations")
+        added += chosen
+    if not added:
+        return {**doc, "added": []}
+    doc["regions"] = doc["regions"] + added
+    doc.setdefault("extensions", []).append({
+        "added": dt.datetime.now().isoformat(timespec="seconds"), "regions": len(added),
+        "frames": sorted({r["frame"] for r in added}), "rule": doc["rule"]})
+    tmp = path.with_suffix(".json.partial")
+    tmp.write_text(json.dumps(doc, indent=2) + "\n")
+    os.replace(tmp, path)
+    return {**doc, "added": added}
+
+
 REVIEWED = "reviewed.json"
 
 
