@@ -1,0 +1,261 @@
+"""`film-dust-train --config FILE`: trains the compact U-Net with masked BCE + Dice
+on synthetic monochrome pairs and, for fine-tuning, IR-labelled crops of training
+frames mixed with synthetic replay.
+
+Everything that decides a comparison is in the config and recorded with every
+checkpoint before training starts: seeds, data and replay mix, crop sampling, budget,
+early-stopping rule and the selection criterion. Only the training partition's frames
+are read for IR crops; a frame of another partition in the config is an error.
+
+Config (JSON):
+    {"seed": 0, "out": "runs/syn", "model": {"base": 16, "depth": 4},
+     "crop": 256, "batch": 16, "steps": 4000, "lr": 1e-3, "init": null,
+     "data": {"synthetic": ["synth/train"],
+              "ir": {"split": "split.json", "canonical": "canonical", "labels": "labels"},
+              "mix": {"synthetic": 1, "ir": 0},
+              "ir_crops": {"positive": 0.5, "clean": 0.25, "hard": 0.25}},
+     "augment": {"exposure": [0.8, 1.25]},
+     "validation": {"synthetic": ["synth/validation"], "every": 250, "patience": 6,
+                    "select": "dice", "guard": {"recall_drop": 0.05, "grain_fp_per_mp": null}}}
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import random
+import time
+from pathlib import Path
+
+import numpy as np
+
+from . import LABEL_DEFECT, LABEL_IGNORE
+
+
+def file_sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class Synthetic:
+    def __init__(self, dirs: list[Path]):
+        self.files = sorted(f for d in dirs for f in Path(d).glob("*.npz"))
+        if not self.files:
+            raise SystemExit(f"no synthetic samples in {dirs}")
+
+    def sample(self, rng: np.random.Generator, crop: int):
+        d = np.load(self.files[int(rng.integers(len(self.files)))])
+        x, y = d["damaged"], d["label"]
+        h, w = x.shape
+        y0, x0 = rng.integers(0, h - crop + 1), rng.integers(0, w - crop + 1)
+        return x[y0:y0 + crop, x0:x0 + crop], y[y0:y0 + crop, x0:x0 + crop]
+
+
+class IrCrops:
+    """Crops of training frames' IR labels: around positives, from trusted clean film,
+    and hard negatives (strong visible detail with no defect)."""
+
+    def __init__(self, cfg: dict, base: Path):
+        split = json.loads((base / cfg["split"]).read_text())
+        self.frames = []
+        for fid, part in sorted(split["frames"].items()):
+            if part != "train":
+                continue
+            lab = base / cfg["labels"] / fid
+            meta = json.loads((lab / "meta.json").read_text()) if (lab / "meta.json").exists() else {}
+            if not meta.get("usable"):
+                continue
+            self.frames.append((fid, base / cfg["canonical"] / fid / "intensity.npy", lab / "labels.npy"))
+        for fid in cfg.get("exclude", []):
+            if split["frames"].get(fid) not in (None, "train"):
+                raise SystemExit(f"{fid} is not a training frame")
+        if not self.frames:
+            raise SystemExit("no usable IR-labelled training frames")
+        self.mix = cfg.get("crops", {"positive": 0.5, "clean": 0.25, "hard": 0.25})
+        self.cache = {}
+
+    def load(self, i):
+        if i not in self.cache:
+            fid, xi, yi = self.frames[i]
+            self.cache[i] = (np.load(xi, mmap_mode="r"), np.load(yi, mmap_mode="r"))
+        return self.cache[i]
+
+    def sample(self, rng: np.random.Generator, crop: int):
+        x, y = self.load(int(rng.integers(len(self.frames))))
+        h, w = x.shape
+        kind = rng.choice(list(self.mix), p=np.array(list(self.mix.values())) / sum(self.mix.values()))
+        for _ in range(50):
+            if kind == "positive":
+                ys, xs = np.nonzero(np.asarray(y[::4, ::4]) == LABEL_DEFECT)
+                if len(ys) == 0:
+                    kind = "clean"
+                    continue
+                k = int(rng.integers(len(ys)))
+                cy, cx = ys[k] * 4 + int(rng.integers(-crop // 3, crop // 3)), xs[k] * 4 + int(rng.integers(-crop // 3, crop // 3))
+                y0, x0 = int(np.clip(cy - crop // 2, 0, h - crop)), int(np.clip(cx - crop // 2, 0, w - crop))
+            else:
+                y0, x0 = int(rng.integers(0, h - crop + 1)), int(rng.integers(0, w - crop + 1))
+            yc = np.asarray(y[y0:y0 + crop, x0:x0 + crop])
+            if (yc != LABEL_IGNORE).mean() < 0.5:
+                continue
+            xc = np.asarray(x[y0:y0 + crop, x0:x0 + crop], np.float32)
+            if kind == "hard":
+                g = np.abs(np.diff(xc, axis=0)).mean() + np.abs(np.diff(xc, axis=1)).mean()
+                if g < np.float32(0.01) and rng.random() < 0.8:
+                    continue
+            return xc, yc
+        return xc, yc
+
+
+def augment(x, y, rng, exposure):
+    k = int(rng.integers(4))
+    x, y = np.rot90(x, k), np.rot90(y, k)
+    if rng.random() < 0.5:
+        x, y = x[:, ::-1], y[:, ::-1]
+    if exposure:
+        x = np.clip(x * rng.uniform(*exposure), 0, 1)
+    return np.ascontiguousarray(x, np.float32), np.ascontiguousarray(y)
+
+
+def masked_loss(logits, label):
+    import torch
+    import torch.nn.functional as F
+
+    valid = (label != LABEL_IGNORE).float()
+    target = (label == LABEL_DEFECT).float()
+    bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    bce = (bce * valid).sum() / valid.sum().clamp(min=1)
+    p = torch.sigmoid(logits) * valid
+    inter = (p * target).sum()
+    dice = 1 - (2 * inter + 1) / (p.sum() + (target * valid).sum() + 1)
+    return bce + dice
+
+
+def evaluate_synthetic(model, dirs: list[Path], device, threshold: float = 0.5) -> dict:
+    """Pixel recall/precision/dice on defects, and false positive pixels per megapixel
+    on samples without any defect (grain-only and zero-defect)."""
+    import torch
+
+    tp = fp = fn = 0
+    fp_clean = clean_px = 0
+    model.eval()
+    with torch.no_grad():
+        for f in sorted(fl for d in dirs for fl in Path(d).glob("*.npz")):
+            d = np.load(f)
+            x = torch.from_numpy(d["damaged"][None, None]).to(device)
+            p = model(x)[0, 0].cpu().numpy() >= threshold
+            y = d["label"]
+            valid = y != LABEL_IGNORE
+            pos = y == LABEL_DEFECT
+            tp += int((p & pos).sum())
+            fn += int((~p & pos).sum())
+            fp += int((p & ~pos & valid).sum())
+            if not pos.any():
+                fp_clean += int((p & valid).sum())
+                clean_px += int(valid.sum())
+    model.train()
+    recall = tp / max(tp + fn, 1)
+    precision = tp / max(tp + fp, 1)
+    return {"recall": recall, "precision": precision, "dice": 2 * tp / max(2 * tp + fp + fn, 1),
+            "grain_fp_per_mp": fp_clean / max(clean_px, 1) * 1e6, "clean_megapixels": clean_px / 1e6}
+
+
+def train(config_path: Path) -> dict:
+    import torch
+
+    from .model import build
+
+    cfg = json.loads(config_path.read_text())
+    base = config_path.parent
+    out = base / cfg["out"]
+    out.mkdir(parents=True, exist_ok=True)
+    seed = int(cfg.get("seed", 0))
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = build(cfg.get("model", {})).to(device)
+    init_meta = None
+    if cfg.get("init"):
+        state = torch.load(base / cfg["init"], map_location=device, weights_only=False)
+        model.load_state_dict(state["model"])
+        init_meta = {"checkpoint": cfg["init"], "sha256": file_sha(base / cfg["init"]), "metrics": state["meta"].get("best")}
+    data = cfg["data"]
+    mix = data.get("mix", {"synthetic": 1, "ir": 0})
+    sources = {}
+    if mix.get("synthetic", 0):
+        sources["synthetic"] = Synthetic([base / d for d in data["synthetic"]])
+    if mix.get("ir", 0):
+        ir_cfg = dict(data["ir"])
+        ir_cfg["crops"] = data.get("ir_crops", ir_cfg.get("crops"))
+        sources["ir"] = IrCrops(ir_cfg, base)
+    names = list(sources)
+    weights = np.array([mix[n] for n in names], float)
+    weights /= weights.sum()
+    val = cfg.get("validation", {})
+    val_dirs = [base / d for d in val.get("synthetic", [])]
+    meta = {
+        "config": cfg, "config_sha256": file_sha(config_path), "seed": seed, "device": str(device),
+        "replay": dict(zip(names, weights.tolist())),
+        "ir_frames": [f[0] for f in sources["ir"].frames] if "ir" in sources else [],
+        "split_sha256": file_sha(base / data["ir"]["split"]) if data.get("ir", {}).get("split") and (base / data["ir"]["split"]).exists() else None,
+        "init": init_meta, "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "selection": val.get("select", "dice"), "patience": val.get("patience", 6),
+    }
+    (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
+    baseline = evaluate_synthetic(model, val_dirs, device) if (init_meta and val_dirs) else None
+    opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 1e-3)), weight_decay=1e-4)
+    crop, batch = int(cfg.get("crop", 256)), int(cfg.get("batch", 16))
+    steps, every = int(cfg.get("steps", 4000)), int(val.get("every", 250))
+    exposure = cfg.get("augment", {}).get("exposure")
+    best, best_score, bad, history = None, -np.inf, 0, []
+    guard = val.get("guard", {})
+    for step in range(1, steps + 1):
+        xs, ys = [], []
+        for _ in range(batch):
+            src = sources[names[int(rng.choice(len(names), p=weights))]]
+            x, y = augment(*src.sample(rng, crop), rng, exposure)
+            xs.append(x)
+            ys.append(y)
+        x = torch.from_numpy(np.stack(xs)[:, None]).to(device)
+        y = torch.from_numpy(np.stack(ys)[:, None]).to(device)
+        loss = masked_loss(model.logits(x), y)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        if step % every == 0 or step == steps:
+            metrics = evaluate_synthetic(model, val_dirs, device) if val_dirs else {"dice": -float(loss)}
+            metrics.update({"step": step, "loss": loss.item()})
+            passed = True
+            if baseline is not None and guard.get("recall_drop") is not None:
+                passed &= metrics["recall"] >= baseline["recall"] - guard["recall_drop"]
+            if baseline is not None and guard.get("grain_fp_per_mp") is not None:
+                passed &= metrics["grain_fp_per_mp"] <= guard["grain_fp_per_mp"]
+            metrics["guard_passed"] = passed
+            history.append(metrics)
+            score = metrics[meta["selection"]] if passed else -np.inf
+            if score > best_score:
+                best_score, bad, best = score, 0, metrics
+                torch.save({"model": model.state_dict(), "config": cfg,
+                            "meta": {**meta, "best": metrics, "baseline": baseline}}, out / "best.pt")
+            else:
+                bad += 1
+            print(json.dumps(metrics), flush=True)
+            if bad >= meta["patience"]:
+                break
+    torch.save({"model": model.state_dict(), "config": cfg, "meta": {**meta, "last": history[-1] if history else None}},
+               out / "last.pt")
+    summary = {"best": best, "baseline": baseline, "history": history,
+               "kept_initial": best is None and baseline is not None}
+    if summary["kept_initial"]:
+        # No checkpoint met the guard: the synthetic-only model is retained.
+        summary["note"] = "fine-tuning never met the synthetic-monochrome guard; keep the initial model"
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="film-dust-train", description=__doc__.splitlines()[0])
+    p.add_argument("--config", type=Path, required=True)
+    a = p.parse_args(argv)
+    print(json.dumps(train(a.config)["best"], indent=2))

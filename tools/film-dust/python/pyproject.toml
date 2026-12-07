@@ -1,0 +1,26 @@
+[project]
+name = "film-dust"
+version = "0.1.0"
+description = "Offline development tools for RAWmakase's experimental monochrome film dust detection: data preparation, IR labels, synthetic pairs, training, ONNX export and evaluation. Never part of the shipped inference path."
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "scipy>=1.10", "tifffile>=2023.1", "pillow>=10"]
+
+[project.optional-dependencies]
+train = ["torch>=2.2", "onnx>=1.15", "onnxruntime>=1.17"]
+test = ["pytest>=7"]
+
+[project.scripts]
+film-dust-data = "film_dust.cli:data_main"
+film-dust-train = "film_dust.cli:train_main"
+film-dust-export = "film_dust.cli:export_main"
+film-dust-evaluate = "film_dust.cli:evaluate_main"
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["film_dust"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

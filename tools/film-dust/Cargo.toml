@@ -1,0 +1,35 @@
+[package]
+name = "film-dust"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Native, Python-free tool for RAWmakase's experimental monochrome film dust detection: canonical inputs, infrared analysis, prediction, healing and the grain helper (docs/film-dust.md)"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "film-dust"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+image.workspace = true
+rayon.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+rawmakase-cancel = { path = "../../crates/rawmakase-cancel", version = "0.1.0" }
+# Scanner samples and the infrared page, read as the app reads them.
+rawmakase-decode = { path = "../../crates/rawmakase-decode", version = "0.1.0" }
+# The model pack, scanner intensity, tiler and session.
+rawmakase-dust = { path = "../../crates/rawmakase-dust", version = "0.1.0" }
+# Infrared analysis, region healing and grain, as plain buffers.
+rawmakase-engine = { path = "../../crates/rawmakase-engine", version = "0.1.0" }
+rawmakase-inference = { path = "../../crates/rawmakase-inference", version = "0.1.0" }
+rawmakase-model = { path = "../../crates/rawmakase-model", version = "0.1.0" }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

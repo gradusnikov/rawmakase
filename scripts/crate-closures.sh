@@ -142,6 +142,9 @@ check rawmakase-install "rawmakase|rawmakase-inference|rawmakase-selection|rawma
 # inference, the cancellation token and the pack record, and no edit, catalog,
 # renderer, decoder, extension host, window, GPU or imaging library.
 check rawmakase-selection "rawmakase|rawmakase-model|rawmakase-catalog|rawmakase-engine|rawmakase-export|rawmakase-interop|rawmakase-decode|rawmakase-protocol|rawmakase-remote|rawmakase-extension.*|wgpu.*|naga|$gui|$native"
+# Monochrome film dust detection takes scanner samples and returns confidence,
+# as the selection models do: inference alone, no GPU, window or imaging library.
+check rawmakase-dust "rawmakase|rawmakase-model|rawmakase-catalog|rawmakase-engine|rawmakase-export|rawmakase-interop|rawmakase-decode|rawmakase-protocol|rawmakase-remote|rawmakase-selection|rawmakase-extension.*|wgpu.*|naga|$gui|$native"
 # The remote worker and its client sit on top of the selection models and inference (and the cancellation token) alone: the protocol
 # and the worker know no catalog, renderer, GUI or native library, and only the
 # AI masks extension composes the client.

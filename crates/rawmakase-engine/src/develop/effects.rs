@@ -212,9 +212,84 @@ pub(crate) fn spatial_finish_scaled(
     });
 }
 
+/// Effects > Grain's settings, as an offline generator gives them
+/// ([`add_grain_encoded`]): Amount, Size and Roughness from 0 to 1, as a recipe holds
+/// them, and the seed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GrainSettings {
+    pub amount: f32,
+    pub size: f32,
+    pub roughness: f32,
+    pub seed: u32,
+}
+
+/// Adds the renderer's grain to `values`, one grey value per pixel of a `width` ×
+/// `height` image in the output encoding the renderer applies grain in (the sRGB
+/// curve, 0 to 1), whose long edge is `edge` pixels at full resolution: grain sizes
+/// are a share of that edge, as in a render at full size. The same settings and
+/// image give the same grain. For offline generators of synthetic film
+/// (docs/film-dust.md), which convert the result to their own representation.
+/// Values that don't hold `width` × `height` pixels are left as they are.
+pub fn add_grain_encoded(
+    values: &mut [f32],
+    width: u32,
+    height: u32,
+    edge: f32,
+    settings: GrainSettings,
+) {
+    if values.len() as u64 != u64::from(width) * u64::from(height) {
+        return;
+    }
+    let effects = Effects {
+        grain: settings.amount,
+        grain_size: settings.size,
+        grain_roughness: settings.roughness,
+        grain_seed: settings.seed,
+        ..Effects::default()
+    };
+    let grain = GrainField::new(&effects, edge);
+    values.par_iter_mut().enumerate().for_each(|(i, v)| {
+        let x = (i % width as usize) as f32;
+        let y = (i / width as usize) as f32;
+        *v = (*v + grain.noise(x, y, 1., *v)).clamp(0., 1.);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The offline grain is the renderer's: deterministic for a seed, different for
+    /// another, and absent at Amount 0.
+    #[test]
+    fn offline_grain_is_deterministic_and_seeded() {
+        let settings = GrainSettings {
+            amount: 0.5,
+            size: 0.25,
+            roughness: 0.5,
+            seed: 7,
+        };
+        let grained = |settings: GrainSettings| {
+            let mut v = vec![0.5f32; 64 * 48];
+            add_grain_encoded(&mut v, 64, 48, 3000., settings);
+            v
+        };
+        let a = grained(settings);
+        assert_eq!(a, grained(settings));
+        assert_ne!(
+            a,
+            grained(GrainSettings {
+                seed: 8,
+                ..settings
+            })
+        );
+        assert!(a.iter().any(|v| (*v - 0.5).abs() > 1e-3));
+        let none = grained(GrainSettings {
+            amount: 0.,
+            ..settings
+        });
+        assert!(none.iter().all(|v| *v == 0.5));
+    }
+
     #[test]
     fn vignette_styles_follow_lightroom_codes_and_old_recipes_keep_theirs() {
         use VignetteStyle::*;

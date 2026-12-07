@@ -1578,6 +1578,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "film-dust"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "image",
+ "rawmakase-cancel",
+ "rawmakase-decode",
+ "rawmakase-dust",
+ "rawmakase-engine",
+ "rawmakase-inference",
+ "rawmakase-model",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4225,6 +4244,19 @@ dependencies = [
  "rawmakase-inference",
  "rawmakase-model",
  "rawmakase-pack",
+ "tempfile",
+]
+
+[[package]]
+name = "rawmakase-dust"
+version = "0.1.0"
+dependencies = [
+ "ort",
+ "rawmakase-cancel",
+ "rawmakase-inference",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 

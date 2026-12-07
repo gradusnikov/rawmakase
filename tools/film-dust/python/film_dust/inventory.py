@@ -1,0 +1,182 @@
+"""Inventory of a scan collection: every TIFF's header facts, read without touching its
+samples (originals stay read-only), the native reader's verdict, and grouping hints.
+
+Grouping is conservative: frames are grouped by acquisition session (scan date and
+film) unless a `groups.json` beside the manifest assigns them, and near-identical
+frames (rescans) are flagged by a perceptual hash of the reduced preview page so they
+can never land in different splits. The manifest records what is known and leaves
+unknowns explicit; it does not assume independent scenes or several film stocks."""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import re
+from pathlib import Path
+
+import numpy as np
+import tifffile
+
+from . import native
+
+SUBFILE_REDUCED = 1
+SUBFILE_MASK = 4
+LSI_ATTRS = ("HDRScan", "Gamma", "GammaMakernotes", "Negative", "ScanRes", "FilmVendor", "FilmBrand",
+             "FilmType", "FilmSource")
+
+
+def lsi(xmp: bytes) -> dict:
+    text = xmp.decode("utf-8", "replace")
+    # Only the packet's top-level attributes, before the settings snapshot SilverFast embeds.
+    head = text.split("Silverfast:OriginalScanFrame", 1)[0]
+    out = {}
+    for name in LSI_ATTRS:
+        m = re.search(rf'Silverfast:{name}="([^"]*)"', head)
+        if m:
+            out[name] = m.group(1)
+    return out
+
+
+def header(path: Path) -> dict:
+    with tifffile.TiffFile(path) as tif:
+        pages = []
+        for i, page in enumerate(tif.pages):
+            pages.append({
+                "index": i,
+                "shape": list(page.shape),
+                "dtype": str(page.dtype),
+                "photometric": int(page.photometric),
+                "subfiletype": int(page.subfiletype),
+                "compression": int(page.compression),
+            })
+        first = tif.pages[0]
+        tags = first.tags
+        software = str(tags["Software"].value) if "Software" in tags else None
+        when = str(tags["DateTime"].value) if "DateTime" in tags else None
+        xmp = tags["XMP"].value if "XMP" in tags else b""
+        orientation = int(tags["Orientation"].value) if "Orientation" in tags else 1
+        has_icc = "InterColorProfile" in tags
+        facts = lsi(xmp if isinstance(xmp, bytes) else bytes(xmp))
+        model = " ".join(str(tags[k].value) for k in ("Make", "Model") if k in tags) or None
+        preview = None
+        for i, page in enumerate(tif.pages):
+            if page.subfiletype & SUBFILE_REDUCED:
+                preview = phash(page.asarray())
+                break
+    ir_pages = [p for p in pages if p["subfiletype"] & SUBFILE_MASK and not p["subfiletype"] & SUBFILE_REDUCED
+                and len(p["shape"]) == 2 and p["dtype"] == "uint16"
+                and p["shape"] == pages[0]["shape"][:2]]
+    return {
+        "pages": pages,
+        "software": software,
+        "scanner": model,
+        "datetime": when,
+        "orientation": orientation,
+        "icc_profile": has_icc,
+        "lsi": facts,
+        "dpi": int(facts["ScanRes"]) if facts.get("ScanRes", "").isdigit() else None,
+        "infrared_pages": [p["index"] for p in ir_pages],
+        "preview_hash": preview,
+    }
+
+
+def phash(image: np.ndarray, size: int = 16) -> str:
+    """A 256-bit average hash of the reduced page's mean channel, for spotting rescans."""
+    grey = image.astype(np.float64)
+    if grey.ndim == 3:
+        grey = grey.mean(axis=2)
+    h, w = grey.shape
+    ys = (np.arange(size + 1) * h / size).astype(int)
+    xs = (np.arange(size + 1) * w / size).astype(int)
+    cells = np.array([[grey[ys[i]:ys[i + 1], xs[j]:xs[j + 1]].mean() for j in range(size)] for i in range(size)])
+    bits = (cells > np.median(cells)).flatten()
+    return "".join("1" if b else "0" for b in bits)
+
+
+def hamming(a: str, b: str) -> int:
+    return sum(x != y for x, y in zip(a, b))
+
+
+def session_key(entry: dict) -> str:
+    """The acquisition group a frame belongs to by default: the scan's day and film."""
+    h = entry["header"]
+    day = "unknown-date"
+    if h.get("datetime"):
+        for fmt in ("%d.%m.%Y %H:%M:%S", "%Y:%m:%d %H:%M:%S"):
+            try:
+                day = dt.datetime.strptime(h["datetime"], fmt).date().isoformat()
+                break
+            except ValueError:
+                continue
+    f = h.get("lsi", {})
+    film = "-".join(x for x in (f.get("FilmVendor"), f.get("FilmBrand"), f.get("FilmType")) if x) or "unknown-film"
+    return f"{day}/{film}"
+
+
+def quick_digest(path: Path) -> str:
+    """SHA-256 of the file's size and first and last MiB: an identity that changes when
+    the file does, without reading 150 MB of every scan."""
+    h = hashlib.sha256()
+    size = path.stat().st_size
+    h.update(str(size).encode())
+    with open(path, "rb") as f:
+        h.update(f.read(1 << 20))
+        if size > 2 << 20:
+            f.seek(-(1 << 20), 2)
+            h.update(f.read(1 << 20))
+    return h.hexdigest()
+
+
+def inventory(root: Path, duplicate_bits: int = 12, use_native: bool = True) -> dict:
+    files = sorted(p for p in root.rglob("*") if p.suffix.lower() in (".tif", ".tiff") and p.is_file())
+    entries = []
+    verdicts = {}
+    if use_native and files:
+        verdicts = {Path(v["path"]): v for v in native.inspect(files)}
+    for path in files:
+        entry = {"path": str(path), "id": path.stem, "bytes": path.stat().st_size, "digest": quick_digest(path)}
+        try:
+            entry["header"] = header(path)
+        except Exception as e:  # a damaged file is recorded, not fatal
+            entry["header"] = None
+            entry["error"] = f"{type(e).__name__}: {e}"
+            entries.append(entry)
+            continue
+        if path in verdicts:
+            entry["native"] = verdicts[path]
+        entry["session"] = session_key(entry)
+        h = entry["header"]
+        film = h["lsi"]
+        entry["polarity"] = {"Yes": "negative", "No": "positive"}.get(film.get("Negative"), "unknown")
+        entry["linear_declared"] = film.get("HDRScan") == "Yes" and film.get("Gamma") == "1" and not h["icc_profile"]
+        entry["usable_infrared"] = bool(entry.get("native", {}).get("infrared"))
+        entries.append(entry)
+    # Rescans: frames whose previews hash within `duplicate_bits` of each other.
+    for i, a in enumerate(entries):
+        a.setdefault("possible_duplicates", [])
+        for b in entries[i + 1:]:
+            ha, hb = (a.get("header") or {}).get("preview_hash"), (b.get("header") or {}).get("preview_hash")
+            if ha and hb and hamming(ha, hb) <= duplicate_bits:
+                a["possible_duplicates"].append(b["id"])
+                b.setdefault("possible_duplicates", []).append(a["id"])
+    films = sorted({e["header"]["lsi"].get("FilmBrand", "?") for e in entries if e.get("header")})
+    return {
+        "root": str(root),
+        "created": dt.datetime.now().isoformat(timespec="seconds"),
+        "count": len(entries),
+        "summary": {
+            "films": films,
+            "sessions": sorted({e["session"] for e in entries if "session" in e}),
+            "negatives": sum(e.get("polarity") == "negative" for e in entries),
+            "with_infrared": sum(bool(e.get("usable_infrared")) for e in entries),
+            "linear_declared": sum(bool(e.get("linear_declared")) for e in entries),
+            "dpis": sorted({e["header"]["dpi"] for e in entries if e.get("header") and e["header"]["dpi"]}),
+            "traditional_bw": "unknown: no frame is recorded as traditional silver B&W; set `film_kind` per group",
+        },
+        "frames": entries,
+    }
+
+
+def write(manifest: dict, out: Path) -> None:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(manifest, indent=2) + "\n")

@@ -102,16 +102,32 @@ pub(super) fn mask(
         .zip(&film.inside)
         .map(|((ir, level), film)| *film && (*ir as f32) < threshold * (*level).max(1) as f32)
         .collect();
-    let opened = dilate(&erode(&below, width, height), width, height);
+    open_and_dilate(&below, &film.inside, width, height)
+}
+
+/// `below` opened by one step, dilated by [`DILATION`] steps and kept within
+/// `inside`: how the samples below the threshold become the mask that is healed.
+pub(super) fn open_and_dilate(
+    below: &[bool],
+    inside: &[bool],
+    width: usize,
+    height: usize,
+) -> Vec<bool> {
+    let opened = dilate(&erode(below, width, height), width, height);
     let mut grown = opened;
     for _ in 0..DILATION {
         grown = dilate(&grown, width, height);
     }
     grown
         .par_iter_mut()
-        .zip(&film.inside)
+        .zip(inside)
         .for_each(|(m, film)| *m &= *film);
     grown
+}
+
+/// One step of the cross-shaped dilation the mask is grown by.
+pub(super) fn dilate_once(set: &[bool], width: usize, height: usize) -> Vec<bool> {
+    dilate(set, width, height)
 }
 
 /// The film's area: samples brighter than half the plane's 99th percentile (the

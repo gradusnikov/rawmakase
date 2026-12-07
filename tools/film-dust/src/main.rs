@@ -1,0 +1,670 @@
+//! `film-dust`: the native side of RAWmakase's experimental monochrome film dust
+//! detection (docs/film-dust.md). Everything a scan passes through at inference
+//! time is here, in Rust, with no Python: reading the scanner's samples, scanner
+//! intensity, the tiled ONNX model and healing. The offline Python tools
+//! (`tools/film-dust/`) call the development commands (`canonical`,
+//! `ir-analysis`, `grain`, `run-tensor`) so they never decode a scan or tile a
+//! frame themselves.
+mod npy;
+mod region;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use rawmakase_cancel::Cancel;
+use rawmakase_decode::raster::scanner;
+use rawmakase_dust::{DustModel, Pack, intensity, tiler};
+use rawmakase_engine::develop::effects::{GrainSettings, add_grain_encoded};
+use rawmakase_engine::develop::retouch::infrared::offline;
+use rawmakase_inference::runtime::{self, LoadOptions};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// The version of this tool's preprocessing and tiling, recorded in provenance:
+/// changed whenever either changes what a model is given.
+const TOOL_CONTRACT: &str = "film-dust-native 1";
+/// The long edge of the overlay image, in pixels.
+const OVERLAY_EDGE: u32 = 2048;
+
+#[derive(Parser)]
+#[command(
+    name = "film-dust",
+    version,
+    about = "Experimental monochrome film dust detection (native)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Prints what a scan holds as JSON: size, channels, polarity, infrared.
+    Inspect { inputs: Vec<PathBuf> },
+    /// Writes the canonical model input (scanner intensity, float32 H×W), the
+    /// visible samples and the infrared plane as .npy files, with meta.json.
+    Canonical {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Also write the visible samples (uint16 H×W×C).
+        #[arg(long)]
+        visible: bool,
+    },
+    /// Writes the infrared analysis before repair morphology: the attenuation
+    /// score, the film region, raw support at the strict and candidate
+    /// thresholds, and Infrared Dust Removal's repair mask.
+    IrAnalysis {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Score below which a sample is a confident defect.
+        #[arg(long, default_value_t = 0.6)]
+        strict: f32,
+        /// Score below which a sample is a candidate (never a clean negative).
+        #[arg(long, default_value_t = 0.85)]
+        candidate: f32,
+        /// The threshold the repair mask is made at.
+        #[arg(long, default_value_t = 0.7)]
+        repair: f32,
+    },
+    /// Detects dust in a scan from its visible samples alone: a full-resolution
+    /// uint16 confidence TIFF, an overlay and provenance.
+    Predict {
+        input: PathBuf,
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// The confidence the overlay marks from.
+        #[arg(long, default_value_t = 0.5)]
+        threshold: f32,
+        /// Also write the confidence as float32 .npy.
+        #[arg(long)]
+        float: bool,
+        #[command(flatten)]
+        runtime: RuntimeArgs,
+    },
+    /// Heals a scan's defects from an explicit mask within an explicit film
+    /// region, and writes the result in the scanner's linear values.
+    Heal {
+        input: PathBuf,
+        /// A confidence TIFF from `predict` (uint16), or a .npy mask (uint8 or
+        /// float32), the scan's size.
+        #[arg(long)]
+        mask: PathBuf,
+        /// JSON film region: {"rect": [x0, y0, x1, y1]} or {"polygon": [[x, y], ...]}.
+        #[arg(long)]
+        film_region: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// The confidence (0 to 1) a pixel is a defect from.
+        #[arg(long, default_value_t = 0.5)]
+        threshold: f32,
+        /// Steps of cross-shaped dilation around the thresholded mask.
+        #[arg(long, default_value_t = 2)]
+        dilation: u32,
+        /// The most of the film the mask may cover before nothing is healed.
+        #[arg(long, default_value_t = offline::MAX_COVERAGE)]
+        max_coverage: f32,
+    },
+    /// Runs a pack's network on one float32 tensor (H×W) for parity checks.
+    RunTensor {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Run the whole-frame tiler instead of one tensor.
+        #[arg(long)]
+        tiled: bool,
+        #[command(flatten)]
+        runtime: RuntimeArgs,
+    },
+    /// Adds the renderer's grain to a float32 H×W image in the sRGB-curve encoding.
+    Grain {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        amount: f32,
+        #[arg(long)]
+        size: f32,
+        #[arg(long)]
+        roughness: f32,
+        #[arg(long)]
+        seed: u32,
+        /// The full-resolution long edge grain sizes are relative to; the image's
+        /// own long edge when not given.
+        #[arg(long)]
+        edge: Option<f32>,
+    },
+}
+
+#[derive(clap::Args)]
+struct RuntimeArgs {
+    /// The ONNX Runtime library; else RAWMAKASE_ORT_LIB, else beside this program.
+    #[arg(long)]
+    runtime: Option<PathBuf>,
+    /// Intra-op threads.
+    #[arg(long)]
+    threads: Option<usize>,
+}
+
+impl RuntimeArgs {
+    fn options(&self) -> LoadOptions {
+        let mut candidates: Vec<PathBuf> = self.runtime.iter().cloned().collect();
+        let dirs = std::env::current_exe()
+            .map(|exe| runtime::dirs_beside(&exe))
+            .unwrap_or_default();
+        candidates.extend(runtime::runtime_candidates(
+            std::env::var_os(runtime::RUNTIME_ENV),
+            &dirs,
+        ));
+        LoadOptions {
+            runtime: candidates,
+            threads: self.threads,
+            provider: None,
+        }
+    }
+}
+
+fn main() {
+    if let Err(error) = run(Cli::parse()) {
+        eprintln!("film-dust: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Inspect { inputs } => {
+            for input in inputs {
+                println!("{}", inspect(&input));
+            }
+            Ok(())
+        }
+        Command::Canonical {
+            input,
+            out,
+            visible,
+        } => canonical(&input, &out, visible),
+        Command::IrAnalysis {
+            input,
+            out,
+            strict,
+            candidate,
+            repair,
+        } => ir_analysis(&input, &out, strict, candidate, repair),
+        Command::Predict {
+            input,
+            model,
+            out,
+            threshold,
+            float,
+            runtime,
+        } => predict(&input, &model, &out, threshold, float, &runtime),
+        Command::Heal {
+            input,
+            mask,
+            film_region,
+            out,
+            threshold,
+            dilation,
+            max_coverage,
+        } => heal(
+            &input,
+            &mask,
+            &film_region,
+            &out,
+            threshold,
+            dilation,
+            max_coverage,
+        ),
+        Command::RunTensor {
+            model,
+            input,
+            out,
+            tiled,
+            runtime,
+        } => run_tensor(&model, &input, &out, tiled, &runtime),
+        Command::Grain {
+            input,
+            out,
+            amount,
+            size,
+            roughness,
+            seed,
+            edge,
+        } => grain(&input, &out, amount, size, roughness, seed, edge),
+    }
+}
+
+/// The scan at `path`, refused unless it is a negative as the contract wants it.
+fn read_negative(path: &Path) -> Result<scanner::ScannerSamples> {
+    let scan = scanner::read(path, Cancel::NEVER)?;
+    if scan.negative != Some(true) {
+        bail!(
+            "{} is not declared a negative (SilverFast Negative=\"Yes\"): the model's contract is a negative's transmission",
+            path.display()
+        );
+    }
+    Ok(scan)
+}
+
+fn inspect(path: &Path) -> serde_json::Value {
+    match scanner::read(path, Cancel::NEVER) {
+        Ok(scan) => json!({
+            "path": path,
+            "ok": true,
+            "width": scan.width,
+            "height": scan.height,
+            "channels": scan.channels,
+            "negative": scan.negative,
+            "software": scan.software,
+            "infrared": scan.infrared.is_some(),
+            "infrared_unsupported": scan.infrared_unsupported,
+        }),
+        Err(error) => json!({ "path": path, "ok": false, "error": format!("{error:#}") }),
+    }
+}
+
+fn meta(scan: &scanner::ScannerSamples, input: &Path) -> serde_json::Value {
+    json!({
+        "input": input,
+        "width": scan.width,
+        "height": scan.height,
+        "channels": scan.channels,
+        "negative": scan.negative,
+        "software": scan.software,
+        "infrared": scan.infrared.is_some(),
+        "infrared_unsupported": scan.infrared_unsupported,
+        "tool_contract": TOOL_CONTRACT,
+        "preprocessing": {
+            "name": rawmakase_dust::contract::PREPROCESSING,
+            "version": rawmakase_dust::contract::PREPROCESSING_VERSION,
+        },
+    })
+}
+
+fn write_json(path: &Path, value: &serde_json::Value) -> Result<()> {
+    std::fs::write(path, serde_json::to_string_pretty(value)? + "\n")
+        .with_context(|| format!("{}", path.display()))
+}
+
+fn canonical(input: &Path, out: &Path, visible: bool) -> Result<()> {
+    let scan = read_negative(input)?;
+    std::fs::create_dir_all(out)?;
+    let (w, h) = (scan.width as usize, scan.height as usize);
+    let values = intensity::from_samples(&scan.samples, scan.channels)
+        .context("the scan's samples are not whole pixels")?;
+    npy::write(&out.join("intensity.npy"), &[h, w], &values)?;
+    if visible {
+        npy::write(
+            &out.join("visible.npy"),
+            &[h, w, scan.channels],
+            &scan.samples,
+        )?;
+    }
+    if let Some(plane) = &scan.infrared {
+        npy::write(&out.join("infrared.npy"), &[h, w], plane.samples())?;
+    }
+    write_json(&out.join("meta.json"), &meta(&scan, input))
+}
+
+fn ir_analysis(input: &Path, out: &Path, strict: f32, candidate: f32, repair: f32) -> Result<()> {
+    let ordered = strict.is_finite() && candidate.is_finite() && strict <= candidate;
+    if !ordered {
+        bail!("the strict threshold {strict} must not be above the candidate {candidate}");
+    }
+    let scan = read_negative(input)?;
+    let Some(plane) = &scan.infrared else {
+        bail!(
+            "{} has no usable infrared plane{}",
+            input.display(),
+            scan.infrared_unsupported
+                .as_deref()
+                .map(|w| format!(": {w}"))
+                .unwrap_or_default()
+        );
+    };
+    std::fs::create_dir_all(out)?;
+    let started = Instant::now();
+    let analysis = offline::analyse(plane, Cancel::NEVER)?;
+    let (w, h) = (analysis.width, analysis.height);
+    let bytes = |m: &[bool]| m.iter().map(|b| u8::from(*b)).collect::<Vec<u8>>();
+    npy::write(&out.join("score.npy"), &[h, w], &analysis.score)?;
+    let refusal = match &analysis.film {
+        Ok(film) => {
+            npy::write(&out.join("film.npy"), &[h, w], &bytes(film))?;
+            None
+        }
+        Err(refusal) => Some(format!("{refusal:?}")),
+    };
+    let strict_support = offline::support(&analysis, strict);
+    let candidate_support = offline::support(&analysis, candidate);
+    let repair_mask = offline::repair_mask(&analysis, repair);
+    npy::write(
+        &out.join("support_strict.npy"),
+        &[h, w],
+        &bytes(&strict_support),
+    )?;
+    npy::write(
+        &out.join("support_candidate.npy"),
+        &[h, w],
+        &bytes(&candidate_support),
+    )?;
+    npy::write(&out.join("repair_mask.npy"), &[h, w], &bytes(&repair_mask))?;
+    let count = |m: &[bool]| m.iter().filter(|b| **b).count();
+    let mut info = meta(&scan, input);
+    info["ir_analysis"] = json!({
+        "refusal": refusal,
+        "thresholds": { "strict": strict, "candidate": candidate, "repair": repair },
+        "film_pixels": analysis.film.as_ref().map(|f| count(f)).unwrap_or(0),
+        "strict_pixels": count(&strict_support),
+        "candidate_pixels": count(&candidate_support),
+        "repair_pixels": count(&repair_mask),
+        "seconds": started.elapsed().as_secs_f32(),
+        "method": rawmakase_engine::develop::retouch::infrared::rendered(),
+    });
+    write_json(&out.join("meta.json"), &info)
+}
+
+fn load_model(pack_dir: &Path, args: &RuntimeArgs) -> Result<DustModel> {
+    let pack = Pack::open(pack_dir)?;
+    let options = args.options();
+    Ok(DustModel::load(pack, &options)?)
+}
+
+fn predict(
+    input: &Path,
+    pack_dir: &Path,
+    out: &Path,
+    threshold: f32,
+    float: bool,
+    args: &RuntimeArgs,
+) -> Result<()> {
+    let started = Instant::now();
+    let mut model = load_model(pack_dir, args)?;
+    let scan = read_negative(input)?;
+    std::fs::create_dir_all(out)?;
+    let (w, h) = (scan.width as usize, scan.height as usize);
+    let values = intensity::from_samples(&scan.samples, scan.channels)
+        .context("the scan's samples are not whole pixels")?;
+    let tiling = model.pack().contract.tiling;
+    let mut confidence = vec![0u16; w * h];
+    let mut floats = if float { vec![0f32; w * h] } else { Vec::new() };
+    let inference = Instant::now();
+    let mut last = 0;
+    tiler::run(
+        &mut model,
+        tiler::Frame {
+            values: &values,
+            width: w,
+            height: h,
+        },
+        tiling,
+        Cancel::NEVER,
+        &mut |done, total| {
+            let percent = done * 100 / total.max(1);
+            if percent / 10 != last {
+                last = percent / 10;
+                eprintln!("film-dust: {done}/{total} tiles");
+            }
+        },
+        |y, row| {
+            for (x, v) in row.iter().enumerate() {
+                confidence[y * w + x] = (v * 65535.).round() as u16;
+            }
+            if float {
+                floats[y * w..(y + 1) * w].copy_from_slice(row);
+            }
+        },
+    )?;
+    let inference_seconds = inference.elapsed().as_secs_f32();
+    let buffer =
+        image::ImageBuffer::<image::Luma<u16>, _>::from_raw(scan.width, scan.height, confidence)
+            .context("the confidence map's size")?;
+    buffer.save(out.join("confidence.tif"))?;
+    if float {
+        npy::write(&out.join("confidence.npy"), &[h, w], &floats)?;
+    }
+    overlay(&values, buffer.as_raw(), w, h, threshold)?.save(out.join("overlay.png"))?;
+    let pack = model.pack();
+    let mut info = meta(&scan, input);
+    info["prediction"] = json!({
+        "model": {
+            "id": pack.contract.id,
+            "version": pack.contract.version,
+            "manifest_sha256": pack.digest,
+            "model_sha256": pack.contract.model.sha256,
+            "training": pack.contract.training,
+        },
+        "tiling": { "tile": tiling.tile, "overlap": tiling.overlap },
+        "provider": model.provider().name(),
+        "runtime": runtime::loaded_runtime(),
+        "overlay_threshold": threshold,
+        "confidence_encoding": "uint16, confidence × 65535, rounded",
+        "infrared_used": false,
+        "inference_seconds": inference_seconds,
+        "total_seconds": started.elapsed().as_secs_f32(),
+        "tool_version": env!("CARGO_PKG_VERSION"),
+    });
+    write_json(&out.join("provenance.json"), &info)
+}
+
+/// A positive rendering of the negative's intensity with predicted defects in red,
+/// reduced to [`OVERLAY_EDGE`]: each output pixel takes the darkest-scaled average
+/// of its block and is marked when any pixel of the block is.
+fn overlay(
+    values: &[f32],
+    confidence: &[u16],
+    w: usize,
+    h: usize,
+    threshold: f32,
+) -> Result<image::RgbImage> {
+    let factor = (w.max(h) as f32 / OVERLAY_EDGE as f32).ceil().max(1.) as usize;
+    let (ow, oh) = (w.div_ceil(factor), h.div_ceil(factor));
+    let mut sorted: Vec<f32> = values.iter().step_by(97).copied().collect();
+    sorted.sort_by(f32::total_cmp);
+    let high = sorted
+        .get(sorted.len() * 99 / 100)
+        .copied()
+        .unwrap_or(1.)
+        .max(1e-6);
+    let cut = (threshold.clamp(0., 1.) * 65535.).round() as u16;
+    let mut img = image::RgbImage::new(ow as u32, oh as u32);
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let (mut sum, mut n, mut marked) = (0f32, 0f32, false);
+            for y in oy * factor..((oy + 1) * factor).min(h) {
+                for x in ox * factor..((ox + 1) * factor).min(w) {
+                    sum += values[y * w + x];
+                    n += 1.;
+                    marked |= confidence[y * w + x] >= cut;
+                }
+            }
+            let t = (sum / n.max(1.) / high).clamp(0., 1.);
+            let grey = ((1. - t.powf(1. / 2.2)) * 255.).round() as u8;
+            let pixel = match marked {
+                true => [255, 0, 0],
+                false => [grey; 3],
+            };
+            img.put_pixel(ox as u32, oy as u32, image::Rgb(pixel));
+        }
+    }
+    Ok(img)
+}
+
+/// The mask at `path`, `w` × `h`, as confidence in 0 to 1.
+fn read_mask(path: &Path, w: usize, h: usize) -> Result<Vec<f32>> {
+    let values: Vec<f32> = match path.extension().and_then(|e| e.to_str()) {
+        Some("npy") => match npy::read::<u8>(path) {
+            Ok((shape, data)) => {
+                check_shape(&shape, w, h)?;
+                data.iter().map(|v| f32::from(u8::from(*v != 0))).collect()
+            }
+            Err(_) => {
+                let (shape, data) = npy::read::<f32>(path)?;
+                check_shape(&shape, w, h)?;
+                data
+            }
+        },
+        _ => {
+            let img = image::open(path).with_context(|| format!("{}", path.display()))?;
+            let grey = img.into_luma16();
+            check_shape(&[grey.height() as usize, grey.width() as usize], w, h)?;
+            grey.into_raw().iter().map(|v| *v as f32 / 65535.).collect()
+        }
+    };
+    Ok(values)
+}
+
+fn check_shape(shape: &[usize], w: usize, h: usize) -> Result<()> {
+    if shape != [h, w] {
+        bail!("the mask is {shape:?}, the scan [{h}, {w}]");
+    }
+    Ok(())
+}
+
+fn heal(
+    input: &Path,
+    mask_path: &Path,
+    region_path: &Path,
+    out: &Path,
+    threshold: f32,
+    dilation: u32,
+    max_coverage: f32,
+) -> Result<()> {
+    let scan = read_negative(input)?;
+    let (w, h) = (scan.width as usize, scan.height as usize);
+    let confidence = read_mask(mask_path, w, h)?;
+    let region = region::FilmRegion::read(region_path)?;
+    let film = region.raster(w, h)?;
+    let thresholded: Vec<bool> = confidence.iter().map(|c| *c >= threshold).collect();
+    let mask = offline::dilate(&thresholded, w, h, dilation);
+    let mut pixels: Vec<[f32; 3]> = match scan.channels {
+        3 => scan
+            .samples
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| p.map(|v| v as f32 / 65535.))
+            .collect(),
+        _ => scan
+            .samples
+            .iter()
+            .map(|v| [*v as f32 / 65535.; 3])
+            .collect(),
+    };
+    let started = Instant::now();
+    let healed = offline::heal(&mut pixels, w, h, &mask, &film, max_coverage, Cancel::NEVER)?;
+    std::fs::create_dir_all(out)?;
+    let channels = scan.channels;
+    let flat: Vec<f32> = match channels {
+        3 => pixels.iter().flatten().copied().collect(),
+        _ => pixels.iter().map(|p| p[0]).collect(),
+    };
+    npy::write(&out.join("healed.npy"), &[h, w, channels], &flat)?;
+    let samples: Vec<u16> = flat
+        .iter()
+        .map(|v| (v.clamp(0., 1.) * 65535.).round() as u16)
+        .collect();
+    match channels {
+        3 => image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(scan.width, scan.height, samples)
+            .context("size")?
+            .save(out.join("healed.tif"))?,
+        _ => image::ImageBuffer::<image::Luma<u16>, _>::from_raw(scan.width, scan.height, samples)
+            .context("size")?
+            .save(out.join("healed.tif"))?,
+    }
+    let bytes: Vec<u8> = mask
+        .iter()
+        .zip(&film)
+        .map(|(m, f)| u8::from(*m && *f))
+        .collect();
+    npy::write(&out.join("repair_mask.npy"), &[h, w], &bytes)?;
+    let mut info = meta(&scan, input);
+    info["heal"] = json!({
+        "mask": mask_path,
+        "film_region": region,
+        "threshold": threshold,
+        "dilation": dilation,
+        "max_coverage": max_coverage,
+        "result": format!("{healed:?}"),
+        "refused": matches!(healed, offline::Healed::Refused { .. }),
+        "space": "scanner linear samples / 65535, same orientation and grid as the input",
+        "method": rawmakase_engine::develop::retouch::infrared::rendered(),
+        "seconds": started.elapsed().as_secs_f32(),
+    });
+    write_json(&out.join("heal.json"), &info)?;
+    if let offline::Healed::Refused { coverage } = healed {
+        eprintln!(
+            "film-dust: nothing healed: the mask covers {:.2}% of the film, more than {:.2}%",
+            coverage * 100.,
+            max_coverage * 100.
+        );
+    }
+    Ok(())
+}
+
+fn run_tensor(
+    pack_dir: &Path,
+    input: &Path,
+    out: &Path,
+    tiled: bool,
+    args: &RuntimeArgs,
+) -> Result<()> {
+    let mut model = load_model(pack_dir, args)?;
+    let (shape, data) = npy::read::<f32>(input)?;
+    let [h, w] = shape[..] else {
+        bail!("the tensor must be H×W, not {shape:?}");
+    };
+    let output = match tiled {
+        true => {
+            let tiling = model.pack().contract.tiling;
+            tiler::run_frame(
+                &mut model,
+                &data,
+                w,
+                h,
+                tiling,
+                Cancel::NEVER,
+                &mut |_, _| {},
+            )?
+        }
+        false => model.run_tensor(&data, w, h, Cancel::NEVER)?,
+    };
+    npy::write(out, &[h, w], &output)
+}
+
+fn grain(
+    input: &Path,
+    out: &Path,
+    amount: f32,
+    size: f32,
+    roughness: f32,
+    seed: u32,
+    edge: Option<f32>,
+) -> Result<()> {
+    let (shape, mut data) = npy::read::<f32>(input)?;
+    let [h, w] = shape[..] else {
+        bail!("the image must be H×W, not {shape:?}");
+    };
+    let edge = edge.unwrap_or(w.max(h) as f32);
+    add_grain_encoded(
+        &mut data,
+        w as u32,
+        h as u32,
+        edge,
+        GrainSettings {
+            amount,
+            size,
+            roughness,
+            seed,
+        },
+    );
+    npy::write(out, &[h, w], &data)
+}

@@ -15,6 +15,7 @@
 //! one scan measured it lies within about half a pixel (docs/retouching.md), which
 //! the mask's two-step dilation covers. A plane of another size is never used.
 mod mask;
+pub mod offline;
 mod repair;
 
 use crate::camera_data::{CameraImage, InfraredPlane};

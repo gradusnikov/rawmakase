@@ -1,0 +1,310 @@
+"""Synthetic monochrome dust pairs with exact labels.
+
+Each sample is made in this order, every random choice drawn from a seed recorded in
+its metadata:
+
+1. **Clean source**: a linear grey scene, from a developed RAW (`--sources`, 16-bit
+   TIFF or .npy, linear) through a random channel mixture, or a procedural scene
+   (gradients, wires, lettering, foliage-like texture, specular highlights).
+2. **Film appearance**: the scene's exposure through a smooth characteristic curve to
+   density, then to a negative's transmission normalized as the scanner records it
+   (clear base near 0.9). An approximation, not an emulsion simulation.
+3. **Grain once, then fork**: RAWmakase's grain (the native `film-dust grain`
+   helper, in its sRGB-curve encoding) is added once with its own seed, and the
+   grain-bearing negative is copied into a clean and a damaged branch.
+4. **Defects** on the damaged branch only: dust blobs, hairs and optional exemplar
+   masks attenuate transmission (`T · (1 − opacity · coverage)`) before any scan
+   step. Grain and defect seeds are independent; there are no scratches.
+5. **Scan**: the same blur on both branches and one shared noise draw scaled by each
+   branch's signal-dependent deviation, then 16-bit quantization.
+6. **Labels**: coverage goes through the same blur; a pixel is a defect where the
+   blurred coverage is substantial and the paired change in the model input stands
+   out from local noise and grain, ignored where coverage is present but the change
+   is weak, clean elsewhere. Repair dilation is not part of the label.
+
+Grain-only and zero-defect samples are included; their labels never hold a defect."""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+from scipy import ndimage
+
+from . import LABEL_CLEAN, LABEL_DEFECT, LABEL_IGNORE, native
+
+GENERATOR_VERSION = 1
+
+
+@dataclass
+class SynthConfig:
+    size: int = 512
+    grain_amount: tuple[float, float] = (0.0, 0.9)
+    grain_size: tuple[float, float] = (0.0, 0.8)
+    grain_roughness: tuple[float, float] = (0.0, 1.0)
+    # The full-resolution long edge grain is scaled to: a 35 mm frame at 3600 dpi.
+    grain_edge: float = 5184.0
+    zero_grain_share: float = 0.1
+    zero_defect_share: float = 0.15
+    dust_count: tuple[int, int] = (0, 12)
+    hair_count: tuple[int, int] = (0, 2)
+    dust_radius: tuple[float, float] = (0.8, 14.0)
+    hair_width: tuple[float, float] = (0.7, 3.0)
+    hair_length: tuple[float, float] = (25.0, 300.0)
+    opacity: tuple[float, float] = (0.35, 1.0)
+    blur_sigma: tuple[float, float] = (0.35, 1.2)
+    noise_gain: tuple[float, float] = (1e-6, 2e-5)   # variance per unit transmission
+    noise_floor: tuple[float, float] = (1e-8, 1e-6)  # variance at zero
+    density_range: tuple[float, float] = (1.2, 2.2)  # dmax - dmin
+    base_density: tuple[float, float] = (0.15, 0.35)
+    visibility: float = 2.5
+    coverage_positive: float = 0.25
+    coverage_ignore: float = 0.02
+    version: int = GENERATOR_VERSION
+    extra: dict = field(default_factory=dict)
+
+
+def sample_rng(seed: int, index: int, stream: str) -> np.random.Generator:
+    digest = hashlib.sha256(f"{seed}/{index}/{stream}".encode()).digest()
+    return np.random.default_rng(int.from_bytes(digest[:8], "little"))
+
+
+def uniform(rng, bounds) -> float:
+    return float(rng.uniform(bounds[0], bounds[1]))
+
+
+# --- 1. clean sources -------------------------------------------------------------
+
+def procedural_scene(rng: np.random.Generator, size: int) -> np.ndarray:
+    """A linear scene built in log exposure, so detail multiplies light and nothing
+    clips: about five stops of range around a random mid grey."""
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float64) / size
+    log2 = rng.uniform(-1.5, 1.5) * (xx - 0.5) + rng.uniform(-1.5, 1.5) * (yy - 0.5)
+    # Foliage-like texture at a few scales.
+    for scale in (4, 16, 48):
+        noise = ndimage.gaussian_filter(rng.normal(size=(size, size)), size / scale)
+        log2 += rng.uniform(0, 1.0) * noise / (noise.std() + 1e-9)
+    # Wires: thin dark and bright lines (real detail a detector must not flag).
+    for _ in range(rng.integers(0, 4)):
+        a, b = rng.random(2), rng.random(2)
+        d = np.abs((b[1] - a[1]) * xx - (b[0] - a[0]) * yy + b[0] * a[1] - b[1] * a[0]) / (np.hypot(*(b - a)) + 1e-9)
+        log2 += rng.choice([-1.5, 1.5]) * (d * size < rng.uniform(0.5, 2.0))
+    # Lettering-like strokes.
+    for _ in range(rng.integers(0, 6)):
+        x0, y0 = rng.integers(0, size - 20, 2)
+        w, h = rng.integers(2, 6), rng.integers(8, 20)
+        log2[y0:y0 + h, x0:x0 + w] += rng.choice([-1.5, 1.5])
+    scene = 0.18 * np.exp2(log2)
+    # Specular highlights, several stops over the scene.
+    for _ in range(rng.integers(0, 5)):
+        cy, cx = rng.integers(0, size, 2)
+        r = rng.uniform(1, 6)
+        scene += 4.0 * np.exp(-(((yy * size - cy) ** 2 + (xx * size - cx) ** 2) / (2 * r * r)))
+    return scene
+
+
+def load_source(path: Path, rng: np.random.Generator, size: int) -> np.ndarray:
+    """A random `size` crop of a linear source, mixed to grey with random weights."""
+    if path.suffix == ".npy":
+        img = np.load(path, mmap_mode="r")
+    else:
+        import tifffile
+        img = tifffile.imread(path)
+    img = np.asarray(img, np.float64)
+    if img.ndim == 3:
+        w = rng.dirichlet([2.0, 2.0, 2.0])
+        img = img[..., :3] @ w
+    if img.max() > 1.5:
+        img = img / 65535.0
+    h, wd = img.shape
+    if h < size or wd < size:
+        raise ValueError(f"{path} is smaller than {size}")
+    y0, x0 = rng.integers(0, h - size + 1), rng.integers(0, wd - size + 1)
+    crop = img[y0:y0 + size, x0:x0 + size]
+    return np.clip(crop / max(np.percentile(crop, 99), 1e-6) * 0.8, 1e-4, None)
+
+
+# --- 2. film appearance -----------------------------------------------------------
+
+def negative(scene: np.ndarray, rng: np.random.Generator, cfg: SynthConfig) -> tuple[np.ndarray, dict]:
+    """Transmission of a negative exposed to `scene`, as the scanner's linear samples."""
+    dmin = uniform(rng, cfg.base_density)
+    drange = uniform(rng, cfg.density_range)
+    mid = np.log10(np.median(scene)) + rng.uniform(-0.5, 0.5)
+    slope = rng.uniform(0.55, 0.8)  # contrast in density per log exposure, before the curve's toe and shoulder
+    logE = np.log10(scene)
+    # A logistic curve whose slope at `mid` is `slope` (gamma).
+    density = dmin + drange / (1 + np.exp(-(4 * slope / drange) * (logE - mid)))
+    transmission = 10 ** (-(density - dmin)) * 0.9  # the clear base reads near 0.9
+    return transmission, {"dmin": dmin, "drange": drange, "mid_log_exposure": float(mid), "slope": slope}
+
+
+# --- 3. grain ---------------------------------------------------------------------
+
+def srgb_encode(x):
+    return np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(np.clip(x, 0, None), 1 / 2.4) - 0.055)
+
+
+def srgb_decode(v):
+    return np.where(v <= 0.04045, v / 12.92, np.power((np.clip(v, 0, None) + 0.055) / 1.055, 2.4))
+
+
+def add_grain(transmission: np.ndarray, rng: np.random.Generator, cfg: SynthConfig) -> tuple[np.ndarray, dict]:
+    if rng.random() < cfg.zero_grain_share:
+        return transmission, {"amount": 0.0}
+    params = {"amount": uniform(rng, cfg.grain_amount), "size": uniform(rng, cfg.grain_size),
+              "roughness": uniform(rng, cfg.grain_roughness), "seed": int(rng.integers(0, 2**31))}
+    encoded = srgb_encode(np.clip(transmission, 0, 1)).astype(np.float32)
+    grained = native.grain(encoded, params["amount"], params["size"], params["roughness"], params["seed"],
+                           edge=cfg.grain_edge)
+    return srgb_decode(grained.astype(np.float64)), params
+
+
+# --- 4. defects -------------------------------------------------------------------
+
+SUPER = 4  # supersampling for coverage
+
+
+def dust_shape(rng, size, radius) -> np.ndarray:
+    n = size * SUPER
+    cy, cx = rng.uniform(0, n, 2)
+    yy, xx = np.ogrid[0:n, 0:n]
+    ang = np.arctan2(yy - cy, xx - cx)
+    wobble = 1 + sum(rng.uniform(-0.25, 0.25) * np.cos(k * ang + rng.uniform(0, 6.3)) for k in (2, 3, 5))
+    r = np.hypot(yy - cy, xx - cx) / (radius * SUPER)
+    return (r < wobble).astype(np.float64)
+
+
+def hair_shape(rng, size, width, length) -> np.ndarray:
+    n = size * SUPER
+    p0 = rng.uniform(0, n, 2)
+    direction = rng.normal(size=2)
+    direction /= np.linalg.norm(direction) + 1e-9
+    p2 = p0 + direction * length * SUPER
+    p1 = (p0 + p2) / 2 + rng.normal(scale=length * SUPER * 0.3, size=2)
+    t = np.linspace(0, 1, int(length * SUPER * 2) + 2)[:, None]
+    pts = (1 - t) ** 2 * p0 + 2 * (1 - t) * t * p1 + t ** 2 * p2
+    canvas = np.zeros((n, n), bool)
+    ij = np.round(pts).astype(int)
+    ok = (ij >= 0).all(1) & (ij < n).all(1)
+    canvas[ij[ok, 1], ij[ok, 0]] = True
+    dist = ndimage.distance_transform_edt(~canvas)
+    return (dist <= width * SUPER / 2).astype(np.float64)
+
+
+def defects(rng, cfg: SynthConfig, exemplars: list[Path]) -> tuple[np.ndarray, list[dict]]:
+    """Attenuation `opacity · coverage` (max over shapes) and the shapes' parameters."""
+    size = cfg.size
+    att = np.zeros((size, size))
+    shapes = []
+    if rng.random() < cfg.zero_defect_share:
+        return att, shapes
+    for _ in range(int(rng.integers(cfg.dust_count[0], cfg.dust_count[1] + 1))):
+        radius = float(np.exp(rng.uniform(np.log(cfg.dust_radius[0]), np.log(cfg.dust_radius[1]))))
+        cov = dust_shape(rng, size, radius)
+        shapes.append({"kind": "dust", "radius": radius})
+        att = np.maximum(att, uniform(rng, cfg.opacity) * cov.reshape(size, SUPER, size, SUPER).mean((1, 3)))
+    for _ in range(int(rng.integers(cfg.hair_count[0], cfg.hair_count[1] + 1))):
+        width, length = uniform(rng, cfg.hair_width), uniform(rng, cfg.hair_length)
+        cov = hair_shape(rng, size, width, length)
+        shapes.append({"kind": "hair", "width": width, "length": length})
+        att = np.maximum(att, uniform(rng, cfg.opacity) * cov.reshape(size, SUPER, size, SUPER).mean((1, 3)))
+    if exemplars and rng.random() < 0.5:
+        from PIL import Image
+        path = exemplars[int(rng.integers(len(exemplars)))]
+        ex = np.asarray(Image.open(path).convert("L"), np.float64) / 255.0
+        scale = rng.uniform(0.25, 1.0)
+        ex = ndimage.zoom(ex, scale, order=1)
+        ex = np.rot90(ex, int(rng.integers(4)))
+        h, w = min(ex.shape[0], size), min(ex.shape[1], size)
+        y0, x0 = rng.integers(0, size - h + 1), rng.integers(0, size - w + 1)
+        layer = np.zeros((size, size))
+        layer[y0:y0 + h, x0:x0 + w] = ex[:h, :w]
+        shapes.append({"kind": "exemplar", "file": path.name, "scale": scale})
+        att = np.maximum(att, uniform(rng, cfg.opacity) * layer)
+    return np.clip(att, 0, 1), shapes
+
+
+# --- 5. scan and 6. labels --------------------------------------------------------
+
+def scan(transmission: np.ndarray, sigma: float, z: np.ndarray, gain: float, floor: float) -> np.ndarray:
+    blurred = ndimage.gaussian_filter(transmission, sigma, mode="reflect")
+    noisy = blurred + np.sqrt(gain * np.clip(blurred, 0, None) + floor) * z
+    return (np.round(np.clip(noisy, 0, 1) * 65535) / 65535).astype(np.float32)
+
+
+def labels_from(clean: np.ndarray, damaged: np.ndarray, coverage: np.ndarray, cfg: SynthConfig) -> np.ndarray:
+    change = clean.astype(np.float64) - damaged
+    hp = clean - ndimage.uniform_filter(clean.astype(np.float64), 9)
+    local = np.sqrt(ndimage.uniform_filter(hp ** 2, 15)) + 1e-6
+    visible = change > cfg.visibility * local
+    label = np.full(clean.shape, LABEL_CLEAN, np.uint8)
+    label[coverage > cfg.coverage_ignore] = LABEL_IGNORE
+    label[(coverage >= cfg.coverage_positive) & visible] = LABEL_DEFECT
+    return label
+
+
+def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemplars: list[Path]) -> dict:
+    scene_rng = sample_rng(seed, index, "scene")
+    if sources and scene_rng.random() < 0.8:
+        src = sources[int(scene_rng.integers(len(sources)))]
+        scene, source = load_source(src, scene_rng, cfg.size), src.name
+    else:
+        scene, source = procedural_scene(scene_rng, cfg.size), "procedural"
+    film_rng = sample_rng(seed, index, "film")
+    transmission, film = negative(scene, film_rng, cfg)
+    grain_rng = sample_rng(seed, index, "grain")
+    grained, grain = add_grain(transmission, grain_rng, cfg)
+    defect_rng = sample_rng(seed, index, "defects")
+    attenuation, shapes = defects(defect_rng, cfg, exemplars)
+    clean_t = grained
+    damaged_t = grained * (1 - attenuation)
+    scan_rng = sample_rng(seed, index, "scan")
+    sigma = uniform(scan_rng, cfg.blur_sigma)
+    gain = float(np.exp(scan_rng.uniform(*np.log(cfg.noise_gain))))
+    floor = float(np.exp(scan_rng.uniform(*np.log(cfg.noise_floor))))
+    z = scan_rng.normal(size=clean_t.shape)
+    clean = scan(clean_t, sigma, z, gain, floor)
+    damaged = scan(damaged_t, sigma, z, gain, floor)
+    coverage = ndimage.gaussian_filter(attenuation, sigma, mode="reflect").astype(np.float32)
+    label = labels_from(clean, damaged, coverage, cfg)
+    meta = {"index": index, "seed": seed, "source": source, "film": film, "grain": grain, "defects": shapes,
+            "scan": {"blur_sigma": sigma, "noise_gain": gain, "noise_floor": floor},
+            "generator_version": GENERATOR_VERSION, "grain_backend": "rawmakase"}
+    return {"clean": clean, "damaged": damaged, "coverage": coverage, "label": label, "meta": meta}
+
+
+def partition_of(name: str, salt: str = "film-dust") -> str:
+    """A stable train/validation/test assignment for a source or exemplar, made before
+    any augmentation (70/15/15 by hash)."""
+    v = int.from_bytes(hashlib.sha256(f"{salt}:{name}".encode()).digest()[:4], "little") % 100
+    return "train" if v < 70 else ("validation" if v < 85 else "test")
+
+
+def run(out: Path, count: int, seed: int, cfg: SynthConfig, partition: str,
+        sources: list[Path], exemplars: list[Path]) -> dict:
+    """`count` samples for `partition`, using only that partition's sources and
+    exemplars, into `out/NNNNNN.npz` with `out/samples.jsonl` and `out/config.json`."""
+    sources = [s for s in sources if partition_of(s.stem) == partition]
+    exemplars = [e for e in exemplars if partition_of(e.stem, "exemplar") == partition]
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "config.json").write_text(json.dumps({"config": asdict(cfg), "seed": seed, "partition": partition,
+                                                 "sources": [s.name for s in sources],
+                                                 "exemplars": [e.name for e in exemplars]}, indent=2) + "\n")
+    stats = {"defect_pixels": 0, "samples_with_defects": 0, "grain_only_with_defects": 0}
+    with open(out / "samples.jsonl", "w") as log:
+        for i in range(count):
+            s = generate(i, seed, cfg, sources, exemplars)
+            if not s["meta"]["defects"] and (s["label"] == LABEL_DEFECT).any():
+                stats["grain_only_with_defects"] += 1
+            np.savez_compressed(out / f"{i:06d}.npz", clean=s["clean"], damaged=s["damaged"],
+                                coverage=s["coverage"], label=s["label"])
+            log.write(json.dumps(s["meta"]) + "\n")
+            n = int((s["label"] == LABEL_DEFECT).sum())
+            stats["defect_pixels"] += n
+            stats["samples_with_defects"] += int(n > 0)
+    if stats["grain_only_with_defects"]:
+        raise SystemExit(f"{stats['grain_only_with_defects']} grain-only samples have defect labels")
+    return stats

@@ -1,0 +1,187 @@
+# Monochrome film dust detection (experimental)
+
+RAWmakase's Infrared Dust Removal ([retouching](retouching.md#infrared-dust-removal))
+needs a physical infrared plane, which traditional silver black-and-white film
+doesn't give: its silver blocks infrared like dust does. This work detects dust and
+hairs from the **visible samples alone** with a small network, and repairs them with
+the same healing Infrared Dust Removal uses. Colour scans with infrared are the source
+of supervision and a proxy validation domain; the goal is monochrome film.
+
+Status: the native contract, inference, repair adapter and the offline data,
+labelling, synthesis, training, export and evaluation tools exist. No model is
+trained, no annotation exists, no benchmark has been run, and nothing is in the app
+yet. Traditional silver B&W effectiveness is **unverified**.
+
+## Where things are
+
+| Part | Where | Runs |
+|---|---|---|
+| Pack contract, scanner intensity, tiler, ONNX session | [`crates/rawmakase-dust`](../crates/rawmakase-dust/src/lib.rs) | native |
+| Scanner samples and infrared page | [`rawmakase_decode::raster::scanner`](../crates/rawmakase-decode/src/raster/scanner.rs) | native |
+| IR analysis before morphology, healing by explicit mask and film region | [`infrared::offline`](../crates/rawmakase-engine/src/develop/retouch/infrared/offline.rs) | native |
+| Grain as a generator | [`effects::add_grain_encoded`](../crates/rawmakase-engine/src/develop/effects.rs) | native |
+| `film-dust` program | [`tools/film-dust`](../tools/film-dust/src/main.rs) | native, no Python |
+| Offline tools | [`tools/film-dust/python/film_dust`](../tools/film-dust/python/film_dust/__init__.py) | Python, development only |
+
+Inference and repair never run Python: `film-dust predict` and `film-dust heal` are
+Rust over the ONNX Runtime the app already loads (`rawmakase-inference`). Python
+prepares data, trains, exports and scores saved native outputs; it never decodes a
+scan for training tensors (it reads the native `canonical` output) and never tiles a
+frame for deployment (its tiler mirror exists for parity checks only).
+
+## Input contract, version 1
+
+Frozen from the Plustek OpticFilm 8300i / SilverFast 9.2.9 HDRi scans
+(`scanner-intensity-transmission` version 1, `film-dust-native 1`):
+
+- **File.** A TIFF whose first page is 16-bit integer RGB or grayscale, no ICC
+  profile, `Software` SilverFast, and whose XMP declares linear samples
+  (`HDRScan="Yes"`, `Gamma="1"`, `GammaMakernotes` 1 when given) and a negative
+  (`Negative="Yes"`). Anything else is refused with the reason; nothing is read as
+  linear by assumption. The infrared page is SilverFast's HDRi page
+  (`NewSubfileType` 4, 16-bit BlackIsZero, the colour page's size), chosen by its
+  tags, never by index; the reduced preview (`NewSubfileType` 1) is skipped.
+- **Samples.** The scanner's linear code values, turned upright by the file's
+  orientation, full resolution, before any crop, lens correction, inversion or edit.
+  Polarity is the negative's transmission as scanned (dust is darker).
+- **Model input.** Scanner intensity: `(r + g + b) / (3 × 65535)` for RGB, `v / 65535`
+  for grayscale, in `f32`. A scanner measure, not a calibrated luminance. No per-tile
+  or per-frame levels. The infrared plane is never an input.
+- **Network.** `[N, 1, H, W]` float in, `[N, 1, H, W]` confidence (sigmoid) out, named in
+  the pack's `dust-model.json`. The network's own first step is a fixed log of the
+  transmission, inside the ONNX graph.
+- **Tiling.** Square tiles (512 by default) every `tile − overlap` pixels, a last
+  tile ending on the edge, mirrored past the frame's edge pixels, blended by ramps
+  over the shared overlap (64 by default). No resizing. Frames smaller than a tile and
+  odd sizes need no special case. The accumulator holds one tile's height of rows.
+- **Pack.** A folder with `model.onnx` and `dust-model.json`, which pins the model's
+  size and SHA-256, the tensor names, the preprocessing name and version, the tiling
+  and the opset (17). A pack naming anything else is refused. The manifest's SHA-256
+  identifies the model in provenance.
+
+The app decodes such a scan as linear sRGB primaries converted to its working space;
+an integration must feed the scanner's samples (`raster::scanner`) or invert that
+conversion exactly, not the developed pixels.
+
+## Measured on the first scans
+
+On `Image 001` (Kodak Gold 200, 5184 × 3588, 3600 dpi):
+
+- **Registration.** The infrared lies about 1.7 to 2.8 pixels **below** the visible
+  image (correlation 0.92 to 0.97 around confident defects, in three windows across
+  the frame). Infrared Dust Removal assumes no offset and dilates by two steps, which
+  doesn't cover all of that; IR labels here are shifted by each frame's measured
+  offset (`registration.json`), and a frame whose offset can't be measured, or exceeds
+  4 pixels, gets no IR labels.
+- **Parity.** PyTorch and native ONNX Runtime 1.23.2 (the pinned release) agree within
+  3 × 10⁻⁷ on one tile, a 777 × 533 frame, a 100 × 37 frame and a 1203 × 901 crop of
+  the real scan, through the native tiler against its Python mirror; the predeclared
+  tolerance is 10⁻⁴ with no threshold flips outside ±10⁻³ of 0.5. An untrained export
+  proves deployment only.
+- **Native inference.** `film-dust predict` on the whole frame, CPU, default
+  threads: 9.1 s of inference, 12.9 s in all, 443 MB peak resident memory.
+- **Native repair.** `film-dust heal` with Infrared Dust Removal's mask and a
+  rectangular film region changed exactly the 1003 masked pixels.
+
+## Workflow
+
+```sh
+cargo build --release -p film-dust
+export RAWMAKASE_ORT_LIB=/path/to/libonnxruntime.so      # the pinned 1.23.2
+cd tools/film-dust/python && pip install -e '.[train,test]'
+film-dust-data inventory SCANS --out WORK/inventory.json
+film-dust-data prepare --inventory WORK/inventory.json --work WORK
+film-dust-data split --inventory WORK/inventory.json --out WORK/split.json --groups groups.json
+film-dust-data label --work WORK --sheets          # then fill WORK/review/*/review.json
+film-dust-data crops --work WORK --partition validation
+film-dust-data crops --work WORK --partition test  # hidden until the final pass
+film-dust-data synthesize --out WORK/synth/train --partition train --count 20000
+film-dust-train --config train.json
+film-dust-export WORK/runs/syn/best.pt --out PACK --runtime "$RAWMAKASE_ORT_LIB"
+film-dust predict SCAN.tif --model PACK --out PRED/ID
+film-dust-evaluate --regions WORK/regions/validation/regions.json \
+  --annotations WORK/regions/validation/annotations --split WORK/split.json --predictions PRED --out report.json
+film-dust heal SCAN.tif --mask PRED/ID/confidence.tif --film-region film.json --out HEALED
+```
+
+Originals are only read. Everything is written under the work folder, which, like
+trained weights and private scans, stays out of the repository.
+
+### Splits
+
+Frames are grouped by acquisition session (scan date and film) unless
+`groups.json` (frame id → roll or scene) says otherwise, and suspected rescans
+(preview hashes within 12 of 256 bits) are merged into one group. Groups go to test,
+then validation, toward 15% of frames each, the rest to training, seeded and recorded
+with reasons. A split is made once; `--force` keeps the old one beside it. With fewer
+than three groups, or no validation or test group, the split is marked
+**exploratory**: results on it are not an independent generalization claim. A
+collection scanned in one session with one film is one group until `groups.json`
+names its rolls.
+
+### IR labels (policy version 1)
+
+From the native analysis before morphology (score = infrared over its 31-sample
+separable median level; raw support at a strict 0.6 and a candidate 0.85 threshold;
+the film region), shifted by the registration offset:
+
+- **Defect (1):** strict-support components visible in the grayscale input (mean
+  visible attenuation at least 3 × the robust local noise), not larger than 4000
+  pixels, and not elongated (major/minor > 5 and ≥ 25 px long) unless a reviewer
+  marked them `hair`.
+- **Ignored (255):** weak candidates, a 3-pixel band around positives, 48 pixels
+  inside the film's edge and everything outside it, broad components, unreviewed
+  elongated components, components reviewed as `scratch`, `ambiguous` or `false`,
+  and components invisible in the grayscale input.
+- **Clean (0):** the rest of the film.
+
+Frames whose plane is refused, whose registration can't be measured or exceeds
+4 pixels are unusable: no label file, never an all-clean target. `--sheets` writes
+crops (visible positive grey beside infrared attenuation) of the components a
+reviewer should classify. Only training frames are labelled from infrared.
+
+### Synthetic pairs
+
+`synth.py` documents the generator (version 1): a linear scene (developed RAW crops
+or procedural), a logistic characteristic curve to a negative's transmission, the
+renderer's grain added once in its sRGB-curve encoding through the native helper and
+shared by both branches, dust, hairs and optional exemplar masks attenuating the
+damaged branch only, one blur and one shared noise draw for both, 16-bit
+quantization, and labels from the blurred coverage and the paired change against
+local noise (weak changes ignored). Grain-only and zero-defect samples are included
+and checked to hold no defect label. Sources and exemplars are assigned to
+partitions by hash before any augmentation. The Newson stochastic grain backend is
+not implemented.
+
+### Training and selection
+
+`film-dust-train` records its config, seeds, replay mix, crop sampling, budget,
+early-stopping rule and selection criterion in `run.json` before training. Loss is
+masked BCE + Dice. Fine-tuning from a synthetic checkpoint evaluates it first on the
+fixed synthetic validation set; a checkpoint whose defect recall falls more than the
+configured tolerance below it, or whose false positives on grain-only samples exceed
+the configured limit, is never selected, and when none qualifies the summary says to
+keep the initial model.
+
+### Evaluation
+
+Fixed regions per validation and test frame, chosen from the canonical intensity
+and film extent before any prediction: one seeded random, one difficult (detail,
+grain, tonal extremes), 512 pixels square, each with a label PNG to paint (0 clean,
+1 defect, 2 ignored). `film-dust-evaluate` matches annotated and predicted components
+one to one within 3 pixels, ignores an 8-pixel halo inside the region's edge, and
+reports component recall, false detections per annotated megapixel, pixel precision
+and recall, recall by size, per stratum and per group, with group-resampled
+intervals when there are three or more groups. Too few defects or too little clean
+area is reported as inconclusive. `--baseline` scores a difference-of-Gaussians
+detector on the same regions.
+
+## Not done yet
+
+- Any trained model, annotation, threshold choice or benchmark (validation or test).
+- Repair-quality measurement (error inside the defect and the repair band, grain
+  statistics), and the native classical baseline (the DoG baseline is Python).
+- The service, saved confidence asset, Develop action and pack installation in the
+  app (plan step 6), and a clean-machine no-Python installation test.
+- The Newson grain backend, FILM-R external check and any traditional silver B&W
+  scans.

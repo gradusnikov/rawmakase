@@ -37,6 +37,8 @@ flowchart TD
     remote[rawmakase-remote]
     inference[rawmakase-inference]
     selection[rawmakase-selection]
+    dust[rawmakase-dust]
+    filmdust[film-dust]
     install[rawmakase-install]
     denoise[rawmakase-denoise]
     aimasks[rawmakase-ai-masks]
@@ -73,6 +75,8 @@ flowchart TD
     mcp --> ctl
     remote --> selection
     selection --> inference
+    dust --> inference
+    filmdust --> dust & decode & engine & inference & model
     inference --> cancel & pack
     install --> model & pack
     aimasks --> sdk & remote & install & protocol
@@ -111,6 +115,8 @@ the app, runs them, and `scripts/deps-crates.txt` keeps them out.)
 | `rawmakase-export` | Developing and writing exports (through `rawmakase-engine`'s opaque `ExportBackend`), with their watermarks (system default and installed fonts loaded without egui), and writing editable previews | The app, the GUI, a window, or direct `wgpu` types |
 | `rawmakase-inference` | The lazily loaded ONNX Runtime, opened from the first of the paths its caller lists that loads and recorded, so a second one is refused with the reason (finding them is each program's: the app's `environment`, the AI masks extension and the remote worker, over its `runtime_candidates` and `dirs_beside`, which read nothing), the provider choice and the session helpers every model shares, `InferenceError`, and AI Denoise's model (its files named as `rawmakase-pack`'s `PinnedFile`): its contract, tiler and gain fit, packed mosaic in, denoised camera RGB out; on Apple platforms its Neural Engine form, run through Core ML by the converted-model loader (`core_ml`) that Sky's GPU form shares | Every workspace crate but `rawmakase-cancel` and `rawmakase-pack` |
 | `rawmakase-selection` | The selection models (Subject, Background and Sky): their pinned contracts, the image and coverage mappings, automatic selection, edge refinement and their sessions, run through inference's runtime, and on Apple platforms Sky's network converted for Core ML, run through inference's converted-model loader: pixels in, coverage out. Each network's input and answer are values too (`networks`), which the sessions feed and read through, so an app that runs a network its own way hands its answer back and gets the same coverage. The AI masks extension's program runs them; the app never links them | Everything but inference and the pack record |
+| `rawmakase-dust` | Experimental monochrome film dust detection ([film dust](film-dust.md)): the model pack's manifest and its pinned contract (scanner intensity of a negative's linear transmission, one channel, tiles mirrored past the frame and blended over their overlap), scanner intensity from 16-bit samples, the tiler with its bounded row accumulator, and the network's session through inference's runtime: scanner samples in, confidence out. No app, service or saved asset uses it yet | Everything but inference (and the cancel token and pack record through it) |
+| `film-dust` (`tools/film-dust`) | The native, Python-free program of film dust detection: reading a scan's own samples and infrared page (`rawmakase_decode::raster::scanner`), canonical tensors for the offline Python tools, the infrared analysis before repair morphology and region healing as plain buffers (`rawmakase_engine::develop::retouch::infrared::offline`), the renderer's grain as a generator (`rawmakase_engine::develop::effects::add_grain_encoded`), `predict` and `heal`. The offline Python tools (data, labels, synthesis, training, export, evaluation) live beside it and are never on the inference path | The catalog, edit session, app, library, command line, export, AI Denoise, installer, extensions and selection models |
 | `rawmakase-denoise` | AI Denoise's service, shared by the app and the command line (re-exported as `rawmakase::ai_denoise`): the queue, the worker and its ONNX session, job keys, the finished-result lookup, `AiBase` for export, and which files its model pack holds and where (`pack`); installing it is the app's. Its callers pass the cache, the model's folder, the runtime libraries to try and the cancel in | The app, the catalog, export, the installer, an HTTP client, the selection models and the GUI; it reaches wgpu only through the renderer, whose `AiSource` it hands on |
 | `rawmakase-install` | What RAWmakase downloads on request, checked and put in a folder its caller names. `models`: installing a model pack, a folder and its files (`rawmakase-pack`'s records), downloaded resumably or copied from a folder, each checked against its size and SHA-256, the receipt that makes a pack installed (whose format and reading are `rawmakase-pack`'s), and the lock across instances; which packs exist, and their folders, are its callers'. `lensfun`: installing, updating and removing Lensfun's lens database, over HTTPS alone (Lensfun publishes no digest), within the archive's limits, published as a version folder and an atomic manifest, under a lock that gives up after five minutes | Everything but the model and `rawmakase-pack` |
 | `rawmakase-remote` | The optional worker binary that runs the same selection models on another computer, and the AI masks extension's client for it, over a bounded TCP protocol | Everything but the selection models and inference |

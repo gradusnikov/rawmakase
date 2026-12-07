@@ -30,6 +30,66 @@ pub(super) fn declared(path: &Path) -> bool {
     software.trim_start().starts_with("SilverFast") && declares_linear(&xmp)
 }
 
+/// What the first page of a TIFF SilverFast wrote says of its samples, for reading
+/// them in the scanner's own terms ([`super::scanner`]).
+pub(super) struct ScanFacts {
+    pub(super) software: String,
+    /// [`declared`]'s answer.
+    pub(super) linear: bool,
+    /// The image's `LSI/` `Negative` property, as `Yes` or `No`.
+    pub(super) negative: Option<bool>,
+}
+
+/// [`ScanFacts`] of the TIFF at `path`; `None` when it isn't a TIFF SilverFast wrote
+/// without an ICC profile tag, or its tags don't read within their limits.
+pub(super) fn scan_facts(path: &Path) -> Option<ScanFacts> {
+    let (software, xmp) = tags(path)?;
+    if !software.trim_start().starts_with("SilverFast") {
+        return None;
+    }
+    let negative = lsi_attribute(&xmp, "Negative").and_then(|v| match v.as_str() {
+        "Yes" => Some(true),
+        "No" => Some(false),
+        _ => None,
+    });
+    Some(ScanFacts {
+        linear: declares_linear(&xmp),
+        negative,
+        software,
+    })
+}
+
+/// The value of the `LSI/` attribute `name` on the packet's `rdf:Description`s,
+/// where SilverFast writes its top-level facts; `None` when it is absent or given
+/// twice differently.
+fn lsi_attribute(packet: &[u8], name: &str) -> Option<String> {
+    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    const META: &str = "adobe:ns:meta/";
+    let text = std::str::from_utf8(packet).ok()?;
+    let doc = roxmltree::Document::parse(text.trim_end_matches('\0')).ok()?;
+    let root = doc.root_element();
+    let rdf = match root.has_tag_name((RDF, "RDF")) {
+        true => root,
+        false => root.children().find(|n| n.has_tag_name((RDF, "RDF")))?,
+    };
+    if !root.has_tag_name((RDF, "RDF")) && !root.has_tag_name((META, "xmpmeta")) {
+        return None;
+    }
+    let mut found: Option<String> = None;
+    for description in rdf
+        .children()
+        .filter(|n| n.has_tag_name((RDF, "Description")))
+    {
+        if let Some(value) = description.attribute((LSI, name)) {
+            match &found {
+                Some(earlier) if earlier != value => return None,
+                _ => found = Some(value.to_string()),
+            }
+        }
+    }
+    found
+}
+
 /// The first page's `Software` and XMP of the TIFF at `path`, each only when its
 /// size, read from its entry, is within its limit; `None` too for a page with an ICC
 /// profile tag.

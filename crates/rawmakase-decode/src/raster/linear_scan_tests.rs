@@ -440,3 +440,60 @@ fn a_profile_tag_of_an_unknown_type_still_keeps_precedence() {
     std::fs::write(&path, bytes).unwrap();
     assert!(max_error(&path, false) < 5e-4);
 }
+
+/// The scanner's own samples come back exactly, with SilverFast's negative fact,
+/// for film dust detection's contract (docs/film-dust.md).
+#[test]
+fn a_declared_scan_reads_as_its_own_samples() {
+    let (_dir, path) = write(&Scan::marked());
+    let scan = crate::raster::scanner::read(&path, Cancel::NEVER).unwrap();
+    assert_eq!((scan.width, scan.height, scan.channels), (WIDTH, HEIGHT, 3));
+    assert_eq!(scan.samples, rgb16());
+    assert_eq!(scan.negative, Some(true));
+    assert!(scan.infrared.is_none());
+    let positive = Scan {
+        xmp: Some(xmp(
+            r#"Silverfast:HDRScan="Yes" Silverfast:Gamma="1" Silverfast:Negative="No""#,
+            "",
+        )),
+        ..Scan::marked()
+    };
+    let (_dir, path) = write(&positive);
+    let scan = crate::raster::scanner::read(&path, Cancel::NEVER).unwrap();
+    assert_eq!(scan.negative, Some(false));
+}
+
+/// A scan whose encoding isn't declared linear, or that has a profile, is refused
+/// rather than read as if it were linear.
+#[test]
+fn an_undeclared_scan_is_refused_by_the_scanner_reader() {
+    for scan in [
+        Scan::default(),
+        Scan {
+            xmp: None,
+            ..Scan::marked()
+        },
+        Scan {
+            xmp: Some(xmp(
+                r#"Silverfast:HDRScan="Yes" Silverfast:Gamma="2.2""#,
+                "",
+            )),
+            ..Scan::marked()
+        },
+        Scan {
+            icc: Some(vec![0; 16]),
+            ..Scan::marked()
+        },
+        Scan {
+            ir_sample: true,
+            ..Scan::marked()
+        },
+    ] {
+        let (_dir, path) = write(&scan);
+        assert!(
+            crate::raster::scanner::read(&path, Cancel::NEVER).is_err(),
+            "{}",
+            path.display()
+        );
+    }
+}
