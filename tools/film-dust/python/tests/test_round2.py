@@ -403,3 +403,56 @@ def test_reusing_a_migrated_source_redevelops_it_first(tmp_path, monkeypatch):
     assert linear.shape == (8, 8, 3) and abs(float(linear[0, 0, 0]) - 0.2) < 1e-6
     record = develop(tmp_path, monkeypatch, [f"{tmp_path}/copy=test"])
     assert record["copy__IMG_1"]["partition"] == "test"
+
+
+def test_a_run_names_its_data_and_keeps_every_checkpoint(tmp_path):
+    torch = __import__("pytest").importorskip("torch")
+    from film_dust import train
+    cfg = synth.SynthConfig(size=64, zero_defect_share=0.0, zero_grain_share=1.0)
+    for name, part in (("tr", "train"), ("va", "validation")):
+        synth.run(tmp_path / name, 4, 1, cfg, part, [], [])
+    (tmp_path / "run.json").write_text(json.dumps({
+        "seed": 0, "out": "runs/x", "model": {"base": 4, "depth": 2}, "workers": 0, "crop": 32, "batch": 2,
+        "steps": 4, "lr": 1e-3, "data": {"synthetic": ["tr"], "mix": {"synthetic": 1, "ir": 0}},
+        "validation": {"synthetic": ["va"], "every": 2, "patience": 5, "select": "dice"}}))
+    train.train(tmp_path / "run.json")
+    meta = json.loads((tmp_path / "runs/x/run.json").read_text())
+    assert meta["data"]["synthetic"]["tr"]["samples"] and meta["data"]["synthetic"]["tr"]["count"] == 4
+    assert meta["schedule"] == "cosine"
+    assert sorted(p.name for p in (tmp_path / "runs/x/checkpoints").iterdir()) == ["step_000002.pt", "step_000004.pt"]
+
+
+@needs_native
+def test_tensor_healing_matches_file_healing_and_the_benchmark_runs(tmp_path):
+    import tifffile
+    from film_dust import native, repairbench
+    rng = np.random.default_rng(0)
+    clean = (0.4 + rng.normal(0, 0.01, (96, 96))).astype(np.float32)
+    damaged = clean.copy()
+    damaged[40:46, 40:46] *= 0.3
+    coverage = np.zeros_like(clean)
+    coverage[40:46, 40:46] = 0.7
+    # The same pixels as a 16-bit grey SilverFast-declared TIFF, healed by `heal`.
+    samples = np.round(damaged * 65535).astype(np.uint16)
+    xmp = ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+           '<rdf:Description xmlns:Silverfast="LSI/" Silverfast:HDRScan="Yes" Silverfast:Gamma="1" '
+           'Silverfast:Negative="Yes"/></rdf:RDF></x:xmpmeta>')
+    tifffile.imwrite(tmp_path / "scan.tif", samples, software="SilverFast 9.2.9",
+                     extratags=[(700, 1, len(xmp), xmp.encode(), True)])
+    mask = (coverage > 0).astype(np.uint8)
+    np.save(tmp_path / "mask.npy", mask)
+    (tmp_path / "film.json").write_text(json.dumps({"rect": [0, 0, 96, 96]}))
+    native.run("heal", tmp_path / "scan.tif", "--mask", tmp_path / "mask.npy", "--film-region", tmp_path / "film.json",
+               "--out", tmp_path / "file")
+    np.save(tmp_path / "x.npy", samples.astype(np.float32) / 65535)
+    native.run("heal-tensor", "--input", tmp_path / "x.npy", "--mask", tmp_path / "mask.npy", "--film-region",
+               tmp_path / "film.json", "--out", tmp_path / "tensor")
+    a = np.load(tmp_path / "file" / "healed.npy")[..., 0]
+    b = np.load(tmp_path / "tensor" / "healed.npy")
+    assert np.abs(a - b).max() < 1e-6
+    assert np.array_equal(np.load(tmp_path / "file" / "repair_mask.npy"), np.load(tmp_path / "tensor" / "repair_mask.npy"))
+    np.savez(tmp_path / "s.npz", clean=clean, damaged=damaged, coverage=coverage, label=np.zeros_like(mask))
+    report = repairbench.bench([tmp_path / "s.npz"], None, None)
+    c = report["conditions"]
+    assert c["oracle"]["support_mean_abs_error"] < 0.5 * c["none"]["support_mean_abs_error"]
+    assert c["oracle"]["outside_changed_px"] == 0

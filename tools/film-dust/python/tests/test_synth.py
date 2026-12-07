@@ -49,3 +49,44 @@ def test_the_same_seed_gives_different_samples_in_each_partition():
     for i in range(3):
         for j in range(i + 1, 3):
             assert not np.array_equal(samples[i]["damaged"], samples[j]["damaged"])
+
+
+def test_the_context_margin_makes_the_crop_independent_of_the_canvas_edge():
+    c = cfg()
+    m = synth.context_margin(c)
+    rng = np.random.default_rng(0)
+    big = rng.random((c.size + 4 * m, c.size + 4 * m)) * 0.5 + 0.2
+    z = rng.normal(size=big.shape)
+    inner = lambda a, k: a[k:k + c.size, k:k + c.size]
+    # Scan and label a canvas with the margin, and a larger one: the centre crops agree.
+    def run(k):
+        window = (slice(2 * m - k, 2 * m + c.size + k),) * 2
+        field, zz = big[window], z[window]
+        clean = synth.scan(field, c.blur_sigma[1], zz, 1e-6, 1e-8)
+        damaged = synth.scan(field * 0.9, c.blur_sigma[1], zz, 1e-6, 1e-8)
+        cov = np.full(field.shape, 0.1, np.float32)
+        return inner(clean, k), inner(synth.labels_from(clean, damaged, cov, c), k)
+    a, la = run(m)
+    b, lb = run(2 * m)
+    assert np.abs(a - b).max() < 2e-5
+    assert np.array_equal(la, lb)
+
+
+@needs_native
+def test_samples_keep_their_size_with_context():
+    s = synth.generate(0, 0, cfg(zero_defect_share=0.0), [], [], "train")
+    assert s["clean"].shape == s["label"].shape == s["coverage"].shape == (128, 128)
+    assert s["meta"]["context"] == synth.context_margin(cfg())
+
+
+def test_a_visible_defocused_speck_is_a_defect_not_ignored():
+    c = cfg()
+    rng = np.random.default_rng(0)
+    clean = (0.4 + rng.normal(0, 0.002, (128, 128))).astype(np.float32)
+    att = np.zeros((128, 128))
+    att[60:68, 60:68] = 0.6
+    coverage = ndimage.gaussian_filter(att, 6)          # strongly defocused: peak far below 0.25
+    assert coverage.max() < 0.25
+    damaged = (clean * (1 - coverage)).astype(np.float32)
+    label = synth.labels_from(clean, damaged, coverage.astype(np.float32), c)
+    assert label[64, 64] == LABEL_DEFECT

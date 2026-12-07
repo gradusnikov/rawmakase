@@ -111,3 +111,68 @@ def make(split: dict, canonical_root: Path, out: Path, partition: str, seed: int
     out.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2) + "\n")
     return result
+
+
+REVIEWED = "reviewed.json"
+
+
+def label_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_label(path: Path, size: int) -> np.ndarray:
+    """The label image at `path`, refused unless it is `size` square of 0, 1 and 2."""
+    if not path.exists():
+        raise ValueError(f"{path} does not exist")
+    label = np.asarray(Image.open(path))
+    if label.ndim != 2 or label.shape != (size, size):
+        raise ValueError(f"{path} is {label.shape}, not {size} × {size} grey")
+    bad = set(np.unique(label).tolist()) - {ANNOTATION_CLEAN, ANNOTATION_DEFECT, ANNOTATION_IGNORE}
+    if bad:
+        raise ValueError(f"{path} holds values {sorted(bad)}; only 0 (clean), 1 (defect) and 2 (ignore) are allowed")
+    return label
+
+
+def mark_reviewed(regions_dir: Path, ids: list[str], reviewer: str) -> dict:
+    """Records each region of `ids` as completely reviewed: its label image checked and its
+    digest kept, so a later edit makes it unreviewed again. An untouched template counts as
+    clean film only once someone marks it reviewed."""
+    import datetime as dt
+    regions = {r["id"]: r for r in json.loads((regions_dir / "regions.json").read_text())["regions"]}
+    path = regions_dir / "annotations" / REVIEWED
+    record = json.loads(path.read_text()) if path.exists() else {}
+    for rid in ids:
+        if rid not in regions:
+            raise SystemExit(f"{rid} is not a region of {regions_dir}")
+        label = regions_dir / "annotations" / f"{rid}.label.png"
+        try:
+            check_label(label, regions[rid]["size"])
+        except ValueError as e:
+            raise SystemExit(str(e))
+        record[rid] = {"sha256": label_digest(label), "reviewer": reviewer,
+                       "reviewed": dt.datetime.now().isoformat(timespec="seconds")}
+    path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+    return record
+
+
+def review_status(regions_dir: Path, regions: list[dict]) -> dict:
+    """Each region's state: `reviewed`, `unreviewed` (never marked), `changed` (edited after
+    it was marked) or `invalid` (missing, wrong size or values)."""
+    path = regions_dir / "annotations" / REVIEWED
+    record = json.loads(path.read_text()) if path.exists() else {}
+    status = {}
+    for r in regions:
+        label = regions_dir / "annotations" / f"{r['id']}.label.png"
+        try:
+            check_label(label, r["size"])
+        except ValueError:
+            status[r["id"]] = "invalid"
+            continue
+        entry = record.get(r["id"])
+        if entry is None:
+            status[r["id"]] = "unreviewed"
+        elif entry["sha256"] != label_digest(label):
+            status[r["id"]] = "changed"
+        else:
+            status[r["id"]] = "reviewed"
+    return status

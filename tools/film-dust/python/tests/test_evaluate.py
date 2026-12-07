@@ -30,3 +30,34 @@ def test_one_prediction_matches_one_defect():
     c[20:22, 22:24] = 0.9      # between both, within tolerance of each
     r = evaluate.score_region(a, c, 0.5, halo=4, tolerance=3)
     assert r["found"] == 1 and r["false"] == 0
+
+
+def test_evaluation_counts_only_reviewed_regions(tmp_path):
+    import json
+    import pytest
+    from PIL import Image
+    from film_dust import crops
+    regions_dir = tmp_path / "regions"
+    (regions_dir / "annotations").mkdir(parents=True)
+    regions = [{"id": f"f-{i}", "frame": "f", "x": 0, "y": 0, "size": 16, "stratum": "random"} for i in range(3)]
+    (regions_dir / "regions.json").write_text(json.dumps({"regions": regions}))
+    for r in regions:
+        Image.fromarray(np.zeros((16, 16), np.uint8)).save(regions_dir / "annotations" / f"{r['id']}.label.png")
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"groups": {"g": {"frames": ["f"]}}, "frames": {"f": "validation"}}))
+    preds = tmp_path / "pred" / "f"
+    preds.mkdir(parents=True)
+    np.save(preds / "confidence.npy", np.zeros((16, 16), np.float32))
+    run = lambda partial=False: evaluate.evaluate(regions_dir / "regions.json", regions_dir / "annotations", split,
+                                                  tmp_path / "pred", None, 0.5, 2, 3, partial)
+    with pytest.raises(SystemExit):
+        run()  # untouched templates are not clean film until reviewed
+    crops.mark_reviewed(regions_dir, ["f-0"], "tester")
+    report = run(partial=True)
+    assert report["coverage"]["reviewed"] == 1 and report["overall"]["regions"] == 1
+    # Editing a reviewed label makes it unreviewed again.
+    Image.fromarray(np.ones((16, 16), np.uint8)).save(regions_dir / "annotations" / "f-0.label.png")
+    assert crops.review_status(regions_dir, regions)["f-0"] == "changed"
+    Image.fromarray(np.full((16, 16), 7, np.uint8)).save(regions_dir / "annotations" / "f-1.label.png")
+    with pytest.raises(SystemExit):
+        crops.mark_reviewed(regions_dir, ["f-1"], "tester")

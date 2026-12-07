@@ -34,8 +34,10 @@ import numpy as np
 from scipy import ndimage
 
 from . import LABEL_CLEAN, LABEL_DEFECT, LABEL_IGNORE, native
+from .defects import SCANNER_PX_PER_MM, DefectModel, density_prior, layout, render
+from .provenance import code_digest
 
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 3  # 2: canvas with context, centre-cropped; 3: physical defect model (`defects`), FILM-AA exemplars
 
 
 @dataclass
@@ -71,6 +73,10 @@ class SynthConfig:
     # (Amount, Size) grid points whose grain matched the measured film, sampled with a
     # jitter of half a grid step, in place of the independent ranges above.
     calibration: str | None = None
+    # Generator 3's defects (`defects.DefectModel`): the FILM-AA exemplar library they draw
+    # shapes and densities from, and the share of defects given an exemplar shape.
+    exemplar_library: str | None = None
+    exemplar_share: float = 0.0
     grain_points: tuple = ()
     grain_steps: tuple = (0.0, 0.0)
     extra: dict = field(default_factory=dict)
@@ -245,39 +251,6 @@ def hair_shape(rng, size, width, length) -> np.ndarray:
     return (dist <= width * SUPER / 2).astype(np.float64)
 
 
-def defects(rng, cfg: SynthConfig, exemplars: list[Path], scale: float = 1.0) -> tuple[np.ndarray, list[dict]]:
-    """Attenuation `opacity · coverage` (max over shapes) and the shapes' parameters."""
-    size = cfg.size
-    att = np.zeros((size, size))
-    shapes = []
-    if rng.random() < cfg.zero_defect_share:
-        return att, shapes
-    for _ in range(int(rng.integers(cfg.dust_count[0], cfg.dust_count[1] + 1))):
-        radius = float(np.exp(rng.uniform(np.log(cfg.dust_radius[0]), np.log(cfg.dust_radius[1])))) * scale
-        cov = dust_shape(rng, size, radius)
-        shapes.append({"kind": "dust", "radius": radius})
-        att = np.maximum(att, uniform(rng, cfg.opacity) * cov.reshape(size, SUPER, size, SUPER).mean((1, 3)))
-    for _ in range(int(rng.integers(cfg.hair_count[0], cfg.hair_count[1] + 1))):
-        width, length = uniform(rng, cfg.hair_width) * max(scale, 0.5), uniform(rng, cfg.hair_length) * scale
-        cov = hair_shape(rng, size, width, length)
-        shapes.append({"kind": "hair", "width": width, "length": length})
-        att = np.maximum(att, uniform(rng, cfg.opacity) * cov.reshape(size, SUPER, size, SUPER).mean((1, 3)))
-    if exemplars and rng.random() < 0.5:
-        from PIL import Image
-        path = exemplars[int(rng.integers(len(exemplars)))]
-        ex = np.asarray(Image.open(path).convert("L"), np.float64) / 255.0
-        zoom = rng.uniform(0.25, 1.0) * scale
-        ex = ndimage.zoom(ex, zoom, order=1)
-        ex = np.rot90(ex, int(rng.integers(4)))
-        h, w = min(ex.shape[0], size), min(ex.shape[1], size)
-        y0, x0 = rng.integers(0, size - h + 1), rng.integers(0, size - w + 1)
-        layer = np.zeros((size, size))
-        layer[y0:y0 + h, x0:x0 + w] = ex[:h, :w]
-        shapes.append({"kind": "exemplar", "file": path.name, "scale": zoom})
-        att = np.maximum(att, uniform(rng, cfg.opacity) * layer)
-    return np.clip(att, 0, 1), shapes
-
-
 # --- 5. scan and 6. labels --------------------------------------------------------
 
 def scan(transmission: np.ndarray, sigma: float, z: np.ndarray, gain: float, floor: float) -> np.ndarray:
@@ -286,37 +259,114 @@ def scan(transmission: np.ndarray, sigma: float, z: np.ndarray, gain: float, flo
     return (np.round(np.clip(noisy, 0, 1) * 65535) / 65535).astype(np.float32)
 
 
+# How far the label rule's local windows reach: a 9-pixel high-pass then a 15-pixel mean,
+# and the window a defect's peak coverage is taken over.
+PEAK_WINDOW = 21
+LABEL_REACH = max(9 // 2 + 15 // 2, PEAK_WINDOW // 2) + 1
+
+
 def labels_from(clean: np.ndarray, damaged: np.ndarray, coverage: np.ndarray, cfg: SynthConfig) -> np.ndarray:
     change = clean.astype(np.float64) - damaged
     hp = clean - ndimage.uniform_filter(clean.astype(np.float64), 9)
     local = np.sqrt(ndimage.uniform_filter(hp ** 2, 15)) + 1e-6
     visible = change > cfg.visibility * local
+    # A pixel is a defect where its change stands out and its coverage is a substantial
+    # share of the defect's own peak: relative, so a strongly defocused speck, whose
+    # coverage is spread thin but which is plainly visible, is a defect, not ignored.
+    peak = ndimage.maximum_filter(coverage, PEAK_WINDOW, mode="nearest")
     label = np.full(clean.shape, LABEL_CLEAN, np.uint8)
     label[coverage > cfg.coverage_ignore] = LABEL_IGNORE
-    label[(coverage >= cfg.coverage_positive) & visible] = LABEL_DEFECT
+    label[(coverage >= np.maximum(cfg.coverage_ignore, cfg.coverage_positive * peak)) & visible] = LABEL_DEFECT
     return label
 
 
-def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemplars: list[Path],
+def context_margin(cfg: SynthConfig) -> int:
+    """Pixels of context each side of a sample: enough that a defect's defocus, the scan
+    blur and the label windows never reach past the canvas, so the centre crop equals a
+    crop of a larger frame. Defects are placed beyond the canvas too (`defect_reach`), so
+    one lying just outside still contributes."""
+    px_per_mm = SCANNER_PX_PER_MM * cfg.defect_scale[1]
+    defocus = 3 * DefectModel().soft_defocus_mm[1] * px_per_mm
+    return int(np.ceil(4 * cfg.blur_sigma[1] + defocus)) + LABEL_REACH
+
+
+def defect_reach(px_per_mm: float) -> int:
+    """How far outside the canvas a defect's centre may lie and still reach into it: half
+    the longest hair, plus its defocus."""
+    model = DefectModel()
+    return int(np.ceil(model.long_hair_mm[1] * px_per_mm / 2 + 3 * model.soft_defocus_mm[1] * px_per_mm)) + 2
+
+
+_CACHE: dict = {}
+
+
+def cached_library(path: str, partition: str) -> dict:
+    """This process's copy of a library partition (`exemplars.load_library`), loaded once."""
+    key = ("library", path, partition)
+    if key not in _CACHE:
+        from .exemplars import load_library
+        _CACHE[key] = load_library(Path(path), partition)
+    return _CACHE[key]
+
+
+def defect_model(cfg: SynthConfig) -> DefectModel:
+    key = ("model", cfg.exemplar_library, cfg.exemplar_share)
+    if key not in _CACHE:
+        _CACHE[key] = _defect_model(cfg)
+    return _CACHE[key]
+
+
+def _defect_model(cfg: SynthConfig) -> DefectModel:
+    """The defect model of `cfg`: densities and class mix from the exemplar library's
+    training scans when there is a library, else a fixed prior of the same form."""
+    if cfg.exemplar_library:
+        densities, weights = density_prior(Path(cfg.exemplar_library), "train")
+    else:
+        densities = [{"dust": 0.4, "hair": 0.06}]
+        weights = {"dust": {"Dust": 0.8, "Dirt": 0.2}, "hair": {"Short hair": 0.75, "Long hair": 0.25}}
+    return DefectModel(exemplar_share=cfg.exemplar_share, densities=densities, class_weights=weights)
+
+
+def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemplars: dict | None,
              partition: str) -> dict:
+    """Sample `index`. `exemplars` is this partition's exemplar library by class
+    (`exemplars.load_library`), or None for procedural shapes only."""
+    halo = context_margin(cfg)
+    canvas = cfg.size + 2 * halo
     scene_rng = sample_rng(seed, index, "scene", partition)
     scene, source = None, "procedural"
     if sources and scene_rng.random() < 0.8:
         for _ in range(5):
             src = sources[int(scene_rng.integers(len(sources)))]
-            scene = load_source(src, scene_rng, cfg.size)
+            scene = load_source(src, scene_rng, canvas)
             if scene is not None:
                 source = src.name
                 break
     if scene is None:
-        scene, source = procedural_scene(scene_rng, cfg.size), "procedural"
+        scene, source = procedural_scene(scene_rng, canvas), "procedural"
     film_rng = sample_rng(seed, index, "film", partition)
     transmission, film = negative(scene, film_rng, cfg)
     grain_rng = sample_rng(seed, index, "grain", partition)
     grained, grain = add_grain(transmission, grain_rng, cfg)
-    defect_rng = sample_rng(seed, index, "defects", partition)
-    scale = float(np.exp(defect_rng.uniform(*np.log(cfg.defect_scale))))
-    attenuation, shapes = defects(defect_rng, cfg, exemplars, scale)
+    # Layout (counts, positions, opacity, defocus) and shapes come from separate streams, so
+    # datasets differing only in the exemplar share pair defect for defect.
+    layout_rng = sample_rng(seed, index, "layout", partition)
+    scale = float(np.exp(layout_rng.uniform(*np.log(cfg.defect_scale))))
+    px_per_mm = SCANNER_PX_PER_MM * scale
+    model = defect_model(cfg)
+    if exemplars is None and cfg.exemplar_library:
+        exemplars = cached_library(cfg.exemplar_library, partition)
+    shapes = []
+    if layout_rng.random() >= cfg.zero_defect_share:
+        reach = defect_reach(px_per_mm)
+        placed = layout(layout_rng, canvas + 2 * reach, px_per_mm, model)
+        for d in placed:
+            d["x"] -= reach
+            d["y"] -= reach
+        attenuation, shapes = render(placed, canvas, px_per_mm, model, exemplars,
+                                     lambda k: sample_rng(seed, index, f"shape/{k}", partition))
+    else:
+        attenuation = np.zeros((canvas, canvas))
     clean_t = grained
     damaged_t = grained * (1 - attenuation)
     scan_rng = sample_rng(seed, index, "scan", partition)
@@ -328,8 +378,11 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
     damaged = scan(damaged_t, sigma, z, gain, floor)
     coverage = ndimage.gaussian_filter(attenuation, sigma, mode="reflect").astype(np.float32)
     label = labels_from(clean, damaged, coverage, cfg)
-    meta = {"index": index, "seed": seed, "source": source, "film": film, "grain": grain, "defects": shapes,
-            "defect_scale": scale,
+    inner = (slice(halo, halo + cfg.size), slice(halo, halo + cfg.size))
+    clean, damaged, coverage, label = clean[inner], damaged[inner], coverage[inner], label[inner]
+    meta = {
+            "context": halo,"index": index, "seed": seed, "source": source, "film": film, "grain": grain, "defects": shapes,
+            "defect_scale": scale, "px_per_mm": px_per_mm,
             "scan": {"blur_sigma": sigma, "noise_gain": gain, "noise_floor": floor},
             "generator_version": GENERATOR_VERSION, "grain_backend": "rawmakase", "partition": partition}
     return {"clean": clean, "damaged": damaged, "coverage": coverage, "label": label, "meta": meta}
@@ -395,17 +448,27 @@ def _one(args) -> dict:
 
 
 def run(out: Path, count: int, seed: int, cfg: SynthConfig, partition: str,
-        sources: list[Path], exemplars: list[Path], jobs: int = 1) -> dict:
+        sources: list[Path], exemplars=None, jobs: int = 1) -> dict:
     """`count` samples for `partition`, using only that partition's sources and
     exemplars, into `out/NNNNNN.npz` with `out/samples.jsonl` and `out/config.json`.
     Each sample depends only on its index and the seed, so `jobs` processes give the
     same files as one."""
     sources = [s for s in sources if is_source(s) and source_partition(s) == partition]
-    exemplars = [e for e in exemplars if partition_of(e.stem, "exemplar") == partition]
+    library_info = None
+    if cfg.exemplar_library:
+        lib_path = Path(cfg.exemplar_library)
+        library_info = {"path": str(lib_path), "manifest_sha256": hashlib.sha256((lib_path / "manifest.json").read_bytes()).hexdigest(),
+                        "partition": partition,
+                        "counts": {c: len(v) for c, v in cached_library(str(lib_path), partition).items()}}
+    exemplars = None  # each worker loads its partition of the library once (`cached_library`)
     out.mkdir(parents=True, exist_ok=True)
+    records = sorted({str(s.parent / RECORD) for s in sources if (s.parent / RECORD).exists()})
+    record_digests = {r: hashlib.sha256(Path(r).read_bytes()).hexdigest() for r in records}
     (out / "config.json").write_text(json.dumps({"config": asdict(cfg), "seed": seed, "partition": partition,
+                                                 "sources_record": record_digests or None,
+                                                 "exemplar_manifest": library_info, "code": code_digest(),
                                                  "sources": [s.name for s in sources],
-                                                 "exemplars": [e.name for e in exemplars]}, indent=2) + "\n")
+                                                 }, indent=2) + "\n")
     tasks = [(i, out, seed, cfg, sources, exemplars, partition) for i in range(count)]
     if jobs > 1:
         from concurrent.futures import ProcessPoolExecutor

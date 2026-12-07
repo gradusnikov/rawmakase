@@ -114,6 +114,24 @@ enum Command {
         #[command(flatten)]
         camera: CameraArgs,
     },
+    /// Heals a float32 tensor (H×W or H×W×3 scanner-linear transmission) through the
+    /// same path as `heal`: for repair benchmarks on synthetic pairs.
+    HealTensor {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        mask: PathBuf,
+        #[arg(long)]
+        film_region: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.5)]
+        threshold: f32,
+        #[arg(long, default_value_t = 2)]
+        dilation: u32,
+        #[arg(long, default_value_t = offline::MAX_COVERAGE)]
+        max_coverage: f32,
+    },
     /// Runs a pack's network on one float32 tensor (H×W) for parity checks.
     RunTensor {
         #[arg(long)]
@@ -258,6 +276,25 @@ fn run(cli: Cli) -> Result<()> {
                 max_coverage,
             },
             camera,
+        ),
+        Command::HealTensor {
+            input,
+            mask,
+            film_region,
+            out,
+            threshold,
+            dilation,
+            max_coverage,
+        } => heal_tensor(
+            &input,
+            &mask,
+            &film_region,
+            &out,
+            Repair {
+                threshold,
+                dilation,
+                max_coverage,
+            },
         ),
         Command::RunTensor {
             model,
@@ -653,6 +690,101 @@ fn check_shape(shape: &[usize], w: usize, h: usize) -> Result<()> {
     Ok(())
 }
 
+/// The one repair path every input takes: `confidence` cut at the threshold, dilated,
+/// clipped to `film` and healed in `pixels` (or refused); the mask actually used (clipped)
+/// comes back with the result.
+fn repair_pixels(
+    pixels: &mut [[f32; 3]],
+    w: usize,
+    h: usize,
+    confidence: &[f32],
+    film: &[bool],
+    repair: Repair,
+) -> Result<(offline::Healed, Vec<bool>)> {
+    let thresholded: Vec<bool> = confidence.iter().map(|c| *c >= repair.threshold).collect();
+    let mask = offline::dilate(&thresholded, w, h, repair.dilation);
+    let healed = offline::heal(
+        pixels,
+        w,
+        h,
+        &mask,
+        film,
+        repair.max_coverage,
+        Cancel::NEVER,
+    )?;
+    let clipped = mask.iter().zip(film).map(|(m, f)| *m && *f).collect();
+    Ok((healed, clipped))
+}
+
+/// [`offline::Healed`] as JSON fields, for tools that aggregate repairs.
+fn outcome(healed: &offline::Healed) -> serde_json::Value {
+    match *healed {
+        offline::Healed::Done {
+            regions,
+            from_donor,
+            diffused,
+            pixels,
+            unhealed,
+            at_film_edge,
+            at_film_edge_pixels,
+        } => json!({
+            "refused": false, "regions": regions, "from_donor": from_donor, "diffused": diffused,
+            "pixels": pixels, "unhealed_pixels": unhealed, "at_film_edge": at_film_edge,
+            "at_film_edge_pixels": at_film_edge_pixels,
+        }),
+        offline::Healed::Refused { coverage } => json!({ "refused": true, "coverage": coverage }),
+    }
+}
+
+/// Heals a float tensor through the same path as [`heal`]: for benchmarks on synthetic
+/// pairs, whose values are already scanner-linear transmission (a negative, 0 to 1), as
+/// H×W grey (repeated to three channels for healing) or H×W×3 RGB.
+fn heal_tensor(
+    input: &Path,
+    mask_path: &Path,
+    region_path: &Path,
+    out: &Path,
+    repair: Repair,
+) -> Result<()> {
+    let (shape, data) = npy::read::<f32>(input)?;
+    let (h, w, channels) = match shape[..] {
+        [h, w] => (h, w, 1),
+        [h, w, c @ (1 | 3)] => (h, w, c),
+        _ => bail!("the tensor must be H×W or H×W×1 or H×W×3, not {shape:?}"),
+    };
+    if let Some(bad) = data.iter().find(|v| !v.is_finite() || **v < 0. || **v > 1.) {
+        bail!(
+            "the tensor holds {bad}: values must be finite, from 0 to 1 (scanner-linear transmission)"
+        );
+    }
+    let confidence = read_mask(mask_path, w, h)?;
+    let region = region::FilmRegion::read(region_path)?;
+    let film = region.raster(w, h)?;
+    let mut pixels: Vec<[f32; 3]> = match channels {
+        3 => data.as_chunks::<3>().0.to_vec(),
+        _ => data.iter().map(|v| [*v; 3]).collect(),
+    };
+    let (healed, mask) = repair_pixels(&mut pixels, w, h, &confidence, &film, repair)?;
+    std::fs::create_dir_all(out)?;
+    let flat: Vec<f32> = match channels {
+        3 => pixels.iter().flatten().copied().collect(),
+        _ => pixels.iter().map(|p| p[0]).collect(),
+    };
+    npy::write(&out.join("healed.npy"), &shape, &flat)?;
+    let bytes: Vec<u8> = mask.iter().map(|m| u8::from(*m)).collect();
+    npy::write(&out.join("repair_mask.npy"), &[h, w], &bytes)?;
+    write_json(
+        &out.join("heal.json"),
+        &json!({
+            "input": input, "mask": mask_path, "film_region": region,
+            "threshold": repair.threshold, "dilation": repair.dilation, "max_coverage": repair.max_coverage,
+            "outcome": outcome(&healed),
+            "space": "the input's own values (scanner-linear transmission), same shape",
+            "method": rawmakase_engine::develop::retouch::infrared::rendered(),
+        }),
+    )
+}
+
 /// How a mask becomes a repair: the confidence it is cut at, the dilation around it
 /// and the most of the film it may cover.
 #[derive(Clone, Copy)]
@@ -680,8 +812,6 @@ fn heal(
     let confidence = read_mask(mask_path, w, h)?;
     let region = region::FilmRegion::read(region_path)?;
     let film = region.raster(w, h)?;
-    let thresholded: Vec<bool> = confidence.iter().map(|c| *c >= threshold).collect();
-    let mask = offline::dilate(&thresholded, w, h, dilation);
     let mut pixels: Vec<[f32; 3]> = match scan.channels {
         3 => scan
             .samples
@@ -697,7 +827,7 @@ fn heal(
             .collect(),
     };
     let started = Instant::now();
-    let healed = offline::heal(&mut pixels, w, h, &mask, &film, max_coverage, Cancel::NEVER)?;
+    let (healed, mask) = repair_pixels(&mut pixels, w, h, &confidence, &film, repair)?;
     std::fs::create_dir_all(out)?;
     let channels = scan.channels;
     let flat: Vec<f32> = match channels {
@@ -721,11 +851,7 @@ fn heal(
             &out.join("healed.tif"),
         )?,
     }
-    let bytes: Vec<u8> = mask
-        .iter()
-        .zip(&film)
-        .map(|(m, f)| u8::from(*m && *f))
-        .collect();
+    let bytes: Vec<u8> = mask.iter().map(|m| u8::from(*m)).collect();
     npy::write(&out.join("repair_mask.npy"), &[h, w], &bytes)?;
     let mut info = meta(&scan, input);
     info["heal"] = json!({
@@ -735,6 +861,7 @@ fn heal(
         "dilation": dilation,
         "max_coverage": max_coverage,
         "result": format!("{healed:?}"),
+        "outcome": outcome(&healed),
         "refused": matches!(healed, offline::Healed::Refused { .. }),
         "space": match gain {
             None => "scanner linear samples / 65535, same orientation and grid as the input",

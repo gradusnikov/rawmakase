@@ -31,6 +31,7 @@ from pathlib import Path
 import numpy as np
 
 from . import LABEL_DEFECT, LABEL_IGNORE
+from .provenance import code_digest
 
 
 def file_sha(path: Path) -> str:
@@ -159,6 +160,37 @@ class Samples(_Stream):
             yield torch.from_numpy(x), torch.from_numpy(y)
 
 
+def sha256_file(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def data_identity(cfg: dict, base: Path) -> dict:
+    """Digests of everything a run trains and validates on, so a run names its data, not
+    just paths: each synthetic set's config and per-sample log, the source record they
+    were made from, the exemplar manifest, and the IR split and labels' metadata."""
+    data, val = cfg.get("data", {}), cfg.get("validation", {})
+    sets = {}
+    for d in list(data.get("synthetic", [])) + list(val.get("synthetic", [])):
+        folder = base / d
+        config = json.loads((folder / "config.json").read_text()) if (folder / "config.json").exists() else {}
+        sets[d] = {"config": sha256_file(folder / "config.json"), "samples": sha256_file(folder / "samples.jsonl"),
+                   "count": len(list(folder.glob("*.npz"))), "sources_record": config.get("sources_record"),
+                   "exemplar_manifest": config.get("exemplar_manifest")}
+    ir = data.get("ir") or {}
+    return {"synthetic": sets, "ir_split": sha256_file(base / ir["split"]) if ir.get("split") else None}
+
+
+def code_revision() -> str | None:
+    import subprocess
+    try:
+        rev = subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, capture_output=True, text=True)
+        dirty = subprocess.run(["git", "status", "--porcelain", "--", "."], cwd=Path(__file__).parent.parent.parent,
+                               capture_output=True, text=True)
+        return rev.stdout.strip() + ("+dirty" if dirty.stdout.strip() else "") if rev.returncode == 0 else None
+    except OSError:
+        return None
+
+
 def masked_loss(logits, label):
     import torch
     import torch.nn.functional as F
@@ -239,6 +271,9 @@ def train(config_path: Path) -> dict:
     val = cfg.get("validation", {})
     val_dirs = [base / d for d in val.get("synthetic", [])]
     meta = {
+        "data": data_identity(cfg, base),
+        "code_revision": code_revision(), "code": code_digest(),
+        "schedule": cfg.get("schedule", "cosine"),
         "config": cfg, "config_sha256": file_sha(config_path), "seed": seed, "device": str(device),
         "replay": dict(zip(names, weights.tolist())),
         "ir_frames": [f[0] for f in sources["ir"].frames] if "ir" in sources else [],
@@ -249,6 +284,11 @@ def train(config_path: Path) -> dict:
     (out / "run.json").write_text(json.dumps(meta, indent=2) + "\n")
     baseline = evaluate_synthetic(model, val_dirs, device) if (init_meta and val_dirs) else None
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 1e-3)), weight_decay=1e-4)
+    # Cosine decay to `lr_min_ratio` of the rate over the step budget; "constant" keeps it.
+    schedule = cfg.get("schedule", "cosine")
+    sched = (torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=int(cfg.get("steps", 4000)), eta_min=float(cfg.get("lr", 1e-3)) * float(cfg.get("lr_min_ratio", 0.02)))
+        if schedule == "cosine" else None)
     crop, batch = int(cfg.get("crop", 256)), int(cfg.get("batch", 16))
     steps, every = int(cfg.get("steps", 4000)), int(val.get("every", 250))
     exposure = cfg.get("augment", {}).get("exposure")
@@ -268,6 +308,8 @@ def train(config_path: Path) -> dict:
         opt.zero_grad()
         loss.backward()
         opt.step()
+        if sched is not None:
+            sched.step()
         if step % every == 0 or step == steps:
             metrics = evaluate_synthetic(model, val_dirs, device) if val_dirs else {"dice": -float(loss)}
             metrics.update({"step": step, "loss": loss.item()})
@@ -282,6 +324,12 @@ def train(config_path: Path) -> dict:
                 passed &= metrics["grain_fp_per_mp"] <= baseline["grain_fp_per_mp"] * guard["grain_fp_factor"] + 1.0
             metrics["guard_passed"] = passed
             history.append(metrics)
+            # Every validated checkpoint is kept, with its synthetic metrics and guard result, so
+            # the final choice can be made on real validation regions among eligible ones
+            # (`film-dust-select`), not only by the synthetic score.
+            (out / "checkpoints").mkdir(exist_ok=True)
+            torch.save({"model": model.state_dict(), "config": cfg, "meta": {**meta, "metrics": metrics, "baseline": baseline}},
+                       out / "checkpoints" / f"step_{step:06d}.pt")
             score = metrics[meta["selection"]] if passed else -np.inf
             if score > best_score:
                 best_score, bad, best = score, 0, metrics
@@ -290,7 +338,9 @@ def train(config_path: Path) -> dict:
             else:
                 bad += 1
             print(json.dumps(metrics), flush=True)
-            if bad >= meta["patience"]:
+            # `"patience": null` disables early stopping: every run takes its full step
+            # budget, as a controlled comparison between training arms requires.
+            if meta["patience"] is not None and bad >= meta["patience"]:
                 break
     torch.save({"model": model.state_dict(), "config": cfg, "meta": {**meta, "last": history[-1] if history else None}},
                out / "last.pt")

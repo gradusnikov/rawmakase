@@ -133,16 +133,24 @@ def group_intervals(rows: list[dict], seed: int = 0, draws: int = 2000) -> dict 
 
 
 def evaluate(regions_path: Path, annotations: Path, split_path: Path, predictions: Path | None,
-             canonical: Path | None, threshold: float, halo: int, tolerance: float) -> dict:
+             canonical: Path | None, threshold: float, halo: int, tolerance: float, partial: bool = False) -> dict:
+    from .crops import review_status
     regions = json.loads(regions_path.read_text())
+    if annotations.resolve() != (regions_path.parent / "annotations").resolve():
+        raise SystemExit("the annotations must be the regions' own folder, where their review record is kept")
+    status = review_status(regions_path.parent, regions["regions"])
+    states = {s: sorted(r for r, v in status.items() if v == s) for s in ("reviewed", "unreviewed", "changed", "invalid")}
+    coverage = {"regions": len(status), **{s: len(v) for s, v in states.items()}}
+    if not partial and len(states["reviewed"]) != len(status):
+        raise SystemExit(f"not every region is reviewed: {json.dumps(coverage)}; mark finished regions with "
+                         f"`film-dust-data review`, or pass --partial to score only reviewed ones")
     split = json.loads(split_path.read_text())
     group_of = {f: g for g, info in split["groups"].items() for f in info["frames"]}
     rows, cache = [], {}
     for r in regions["regions"]:
-        label_path = annotations / f"{r['id']}.label.png"
-        if not label_path.exists():
+        if status[r["id"]] != "reviewed":
             continue
-        ann = np.asarray(Image.open(label_path))
+        ann = np.asarray(Image.open(annotations / f"{r['id']}.label.png"))
         if r["frame"] not in cache:
             if predictions is not None:
                 cache = {r["frame"]: read_confidence(predictions, r["frame"])}
@@ -155,7 +163,8 @@ def evaluate(regions_path: Path, annotations: Path, split_path: Path, prediction
         row.update({"region": r["id"], "frame": r["frame"], "group": group_of.get(r["frame"], r["frame"]),
                     "stratum": r["stratum"]})
         rows.append(row)
-    report = {"threshold": threshold, "halo": halo, "tolerance": tolerance,
+    report = {"threshold": threshold, "halo": halo, "tolerance": tolerance, "coverage": coverage, "partial": partial,
+              "not_scored": {s: v for s, v in states.items() if s != "reviewed" and v},
               "source": str(predictions) if predictions else "dog-baseline",
               "overall": summarize(rows) if rows else None,
               "strata": {s: summarize([r for r in rows if r["stratum"] == s])
@@ -179,9 +188,11 @@ def main(argv=None):
     p.add_argument("--halo", type=int, default=8)
     p.add_argument("--tolerance", type=float, default=3.0)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--partial", action="store_true", help="score only the reviewed regions (reported as partial)")
     a = p.parse_args(argv)
     if (a.predictions is None) == (a.baseline is None):
         p.error("give --predictions or --baseline")
-    report = evaluate(a.regions, a.annotations, a.split, a.predictions, a.baseline, a.threshold, a.halo, a.tolerance)
+    report = evaluate(a.regions, a.annotations, a.split, a.predictions, a.baseline, a.threshold, a.halo, a.tolerance,
+                      a.partial)
     a.out.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["overall"], indent=2))

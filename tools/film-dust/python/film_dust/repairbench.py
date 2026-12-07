@@ -1,0 +1,115 @@
+"""Repair benchmark on synthetic pairs: how close healing brings a damaged sample to its
+clean twin, through the native repair path (`film-dust heal-tensor`, the same threshold →
+dilation → film clipping → refusal → healer as for scans).
+
+For each sample, three conditions:
+
+- **none**: the damaged sample as it is (the floor every repair must beat);
+- **oracle**: the mask is the true damage support, all synthetic coverage above the ignore
+  level, weak damage included: it measures the healer alone;
+- **predicted**: a model pack's confidence (`film-dust run-tensor --tiled`): detector and
+  healer together.
+
+Measured against the clean twin, in the samples' own scanner-linear values:
+
+- inside the true support (every defect, missed, refused or unhealed ones included);
+- in the requested repair band (the requested mask outside the support);
+- outside the requested mask, where nothing may change (a check, expected 0);
+- false repairs: requested pixels and components on clean film (no damage within 3 px);
+- grain: the detrended residual's deviation in repaired clean-reference pixels, healed
+  against clean (1 means the healed texture is as grainy as the film around it).
+
+Denominators are kept: samples, requested, refused, unhealed and film-edge counts. The film
+region is the whole crop: a crop edge is not a physical film boundary, and refusal shares are
+crop shares, not frame shares."""
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from scipy import ndimage
+
+from . import native
+
+IGNORE_LEVEL = 0.02
+
+
+def residual(x: np.ndarray) -> np.ndarray:
+    lg = np.log(np.clip(x.astype(np.float64), 1e-4, None))
+    return lg - ndimage.gaussian_filter(lg, 4)
+
+
+def heal(damaged: np.ndarray, confidence: np.ndarray, tmp: Path, **repair) -> tuple[np.ndarray, np.ndarray, dict]:
+    np.save(tmp / "x.npy", damaged.astype(np.float32))
+    np.save(tmp / "m.npy", confidence.astype(np.float32))
+    h, w = damaged.shape[:2]
+    (tmp / "film.json").write_text(json.dumps({"rect": [0, 0, w, h]}))
+    args = ["heal-tensor", "--input", tmp / "x.npy", "--mask", tmp / "m.npy", "--film-region", tmp / "film.json",
+            "--out", tmp / "out"]
+    for k, v in repair.items():
+        args += [f"--{k.replace('_', '-')}", str(v)]
+    native.run(*args)
+    return (np.load(tmp / "out" / "healed.npy"), np.load(tmp / "out" / "repair_mask.npy").astype(bool),
+            json.loads((tmp / "out" / "heal.json").read_text())["outcome"])
+
+
+def measure(clean, damaged, healed, support, requested) -> dict:
+    err = np.abs(healed.astype(np.float64) - clean)
+    band = requested & ~support
+    near = ndimage.binary_dilation(support, iterations=3)
+    false = requested & ~near
+    out = {
+        "support_px": int(support.sum()), "support_abs_error": float(err[support].sum()),
+        "band_px": int(band.sum()), "band_abs_error": float(err[band].sum()),
+        "outside_changed_px": int((np.abs(healed - damaged) > 1e-7)[~requested].sum()),
+        "requested_px": int(requested.sum()), "false_px": int(false.sum()),
+        "false_components": int(ndimage.label(false)[1]),
+    }
+    repaired_clean = requested & ~near
+    if repaired_clean.sum() > 20:
+        rc, rh = residual(clean), residual(healed)
+        out["grain_ratio"] = float(rh[repaired_clean].std() / max(rc[repaired_clean].std(), 1e-9))
+    return out
+
+
+def bench(samples: list[Path], pack: Path | None, runtime: Path | None, threshold: float = 0.5,
+          dilation: int = 2, max_coverage: float = 0.02) -> dict:
+    rows = []
+    conditions = ["none", "oracle"] + (["predicted"] if pack else [])
+    with tempfile.TemporaryDirectory() as t:
+        tmp = Path(t)
+        for path in samples:
+            d = np.load(path)
+            clean, damaged, coverage = d["clean"].astype(np.float64), d["damaged"], d["coverage"]
+            support = coverage > IGNORE_LEVEL
+            row = {"sample": path.name}
+            row["none"] = measure(clean, damaged, damaged, support, np.zeros_like(support))
+            healed, req, outcome = heal(damaged, support.astype(np.float32), tmp, threshold=0.5, dilation=dilation,
+                                        max_coverage=max_coverage)
+            row["oracle"] = {**measure(clean, damaged, healed, support, req), "outcome": outcome}
+            if pack:
+                conf = native.run_tensor(pack, damaged, tiled=True, runtime=runtime)
+                healed, req, outcome = heal(damaged, conf, tmp, threshold=threshold, dilation=dilation,
+                                            max_coverage=max_coverage)
+                row["predicted"] = {**measure(clean, damaged, healed, support, req), "outcome": outcome}
+            rows.append(row)
+    summary = {}
+    for c in conditions:
+        t = lambda k: sum(r[c].get(k, 0) for r in rows)
+        outs = [r[c].get("outcome", {}) for r in rows]
+        grains = [r[c]["grain_ratio"] for r in rows if "grain_ratio" in r[c]]
+        summary[c] = {
+            "samples": len(rows), "support_px": t("support_px"),
+            "support_mean_abs_error": t("support_abs_error") / max(t("support_px"), 1),
+            "band_mean_abs_error": t("band_abs_error") / max(t("band_px"), 1), "band_px": t("band_px"),
+            "outside_changed_px": t("outside_changed_px"), "requested_px": t("requested_px"),
+            "false_px": t("false_px"), "false_components": t("false_components"),
+            "refused_samples": sum(bool(o.get("refused")) for o in outs),
+            "unhealed_px": sum(o.get("unhealed_pixels", 0) for o in outs),
+            "film_edge_px": sum(o.get("at_film_edge_pixels", 0) for o in outs),
+            "grain_ratio_median": float(np.median(grains)) if grains else None, "grain_ratio_samples": len(grains),
+        }
+    return {"conditions": summary, "threshold": threshold, "dilation": dilation, "max_coverage": max_coverage,
+            "pack": str(pack) if pack else None, "film_region": "whole crop (not a physical film edge)", "rows": rows}

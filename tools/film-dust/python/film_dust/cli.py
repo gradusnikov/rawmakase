@@ -65,13 +65,28 @@ def data_main(argv=None):
     s.add_argument("--work", type=Path, required=True)
     s.add_argument("--partition", choices=("validation", "test"), required=True)
     s.add_argument("--seed", type=int, default=0)
+    s = sub.add_parser("review", help="mark annotated regions as completely reviewed")
+    s.add_argument("--work", type=Path, required=True)
+    s.add_argument("--partition", choices=("validation", "test"), required=True)
+    s.add_argument("--reviewer", required=True)
+    s.add_argument("regions", nargs="+", help="region ids, as in regions.json")
+    s = sub.add_parser("repair-bench", help="repair quality on synthetic pairs: no repair, oracle mask, predicted mask")
+    s.add_argument("--set", type=Path, required=True, help="a synthetic set folder")
+    s.add_argument("--pack", type=Path, help="a model pack, for the predicted condition")
+    s.add_argument("--runtime", type=Path)
+    s.add_argument("--limit", type=int, default=100)
+    s.add_argument("--threshold", type=float, default=0.5)
+    s.add_argument("--dilation", type=int, default=2)
+    s.add_argument("--out", type=Path, required=True)
     s = sub.add_parser("synthesize", help="synthetic monochrome pairs")
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--partition", choices=("train", "validation", "test"), required=True)
     s.add_argument("--count", type=int, required=True)
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--sources", type=Path, help="folder of linear developed RAW crops (.tif/.npy)")
-    s.add_argument("--exemplars", type=Path, help="folder of defect exemplar masks (.png), no scratches")
+    s.add_argument("--exemplars", type=Path, help="FILM-AA exemplar library (exemplars.build); its training scans also "
+                   "give the defect densities")
+    s.add_argument("--exemplar-share", type=float, default=0.0, help="share of defects given an exemplar shape")
     s.add_argument("--size", type=int, default=512)
     s.add_argument("--grain-calibration", type=Path, help="JSON from `grain-calibrate`")
     s.add_argument("--jobs", type=int, default=1)
@@ -170,17 +185,30 @@ def data_main(argv=None):
         split_doc = json.loads((a.work / "split.json").read_text())
         result = crops.make(split_doc, a.work / "canonical", a.work / "regions" / a.partition, a.partition, a.seed)
         print(f"{len(result['regions'])} regions")
+    elif a.command == "review":
+        from . import crops
+        record = crops.mark_reviewed(a.work / "regions" / a.partition, a.regions, a.reviewer)
+        print(f"{len(record)} regions reviewed")
+    elif a.command == "repair-bench":
+        from . import repairbench
+        samples = sorted(a.set.glob("*.npz"))[:a.limit]
+        report = repairbench.bench(samples, a.pack, a.runtime, a.threshold, a.dilation)
+        a.out.write_text(json.dumps(report, indent=1) + "\n")
+        print(json.dumps(report["conditions"], indent=1))
     elif a.command == "synthesize":
         from . import synth
         sources = sorted(a.sources.iterdir()) if a.sources else []
-        exemplars = sorted(a.exemplars.glob("*.png")) if a.exemplars else []
         cfg = synth.SynthConfig(size=a.size)
         if a.grain_calibration:
             cfg = cfg.calibrated(a.grain_calibration)
+        from dataclasses import replace
         if a.defect_scale:
-            from dataclasses import replace
             cfg = replace(cfg, defect_scale=tuple(a.defect_scale))
-        stats = synth.run(a.out, a.count, a.seed, cfg, a.partition, sources, exemplars, a.jobs)
+        if a.exemplars:
+            cfg = replace(cfg, exemplar_library=str(a.exemplars.resolve()), exemplar_share=a.exemplar_share)
+        elif a.exemplar_share:
+            raise SystemExit("--exemplar-share needs --exemplars")
+        stats = synth.run(a.out, a.count, a.seed, cfg, a.partition, sources, None, a.jobs)
         print(json.dumps(stats))
 
     elif a.command == "develop-sources":
