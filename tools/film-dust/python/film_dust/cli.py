@@ -161,10 +161,21 @@ def data_main(argv=None):
         # The record exists before anything is developed: a folder with a record never
         # gives an unrecorded source a partition (`synth.source_partition`).
         synth.write_sources_record(a.out, record)
-        # Frames already developed, by frame name (the RAW's file name without its
-        # folder): a copy in another shoot's folder, in this run or an earlier one,
-        # stays with its first shoot and partition.
-        seen = {entry["frame"]: name for name, entry in record.items()}
+        # Frames already developed, by content (a digest of the RAW's size and first and
+        # last MiB): a copy in another shoot's folder, in this run or an earlier one,
+        # stays with its first shoot and partition. File names don't identify a frame:
+        # a camera's numbering wraps, so different photos share them.
+        from .inventory import quick_digest
+
+        def content_of(name: str, entry: dict) -> str | None:
+            if entry.get("content"):
+                return entry["content"]
+            meta = a.out / name / "meta.json"
+            source = json.loads(meta.read_text()).get("input") if meta.exists() else None
+            return quick_digest(Path(source)) if source and Path(source).exists() else None
+        for name, entry in record.items():
+            entry.setdefault("content", content_of(name, entry))
+        seen = {entry["content"]: name for name, entry in record.items() if entry.get("content")}
         plan = []
         for item in a.assign:
             folder, part = item.rsplit("=", 1)
@@ -176,24 +187,25 @@ def data_main(argv=None):
             shoot = Path(folder).name.replace(" ", "_")
             for raw in raws:
                 name = f"{shoot}__{raw.stem}"
-                if raw.stem in seen and seen[raw.stem] != name:
-                    print(f"{raw}: skipped, same frame as {seen[raw.stem]}")
+                content = quick_digest(raw)
+                if content in seen and seen[content] != name:
+                    print(f"{raw}: skipped, same frame as {seen[content]}")
                     continue
-                seen[raw.stem] = name
+                seen[content] = name
                 known = record.get(name)
-                if known and (known["frame"], known["shoot"]) != (raw.stem, shoot):
+                if known and (known.get("content"), known["shoot"]) != (content, shoot):
                     raise SystemExit(f"{raw} would be developed as {name}, which is already frame "
                                      f"{known['frame']} of shoot {known['shoot']}. Nothing was developed.")
-                if any(n == name and r != raw for r, n, _, _ in plan):
+                if any(n == name and r != raw for r, n, *_ in plan):
                     raise SystemExit(f"{raw} and another RAW would both be developed as {name}. Nothing was developed.")
                 earlier = record.get(name, {}).get("partition", part)
                 if earlier != part and not a.reassign:
                     raise SystemExit(f"{name} is already a {earlier} source; pass --reassign to move it "
                                      "(only before any synthetic set was made from it). Nothing was developed.")
-                plan.append((raw, name, shoot, part))
+                plan.append((raw, name, shoot, part, content))
         # Every conflict is found before anything is developed; each source is recorded
         # as soon as it exists, so none is ever left without its partition.
-        for raw, name, shoot, part in plan:
+        for raw, name, shoot, part, content in plan:
             # `meta.json` is written last: without it a folder is a failed development.
             # A complete folder is reused only for the RAW its own meta.json names.
             done = a.out / name / "meta.json"
@@ -210,7 +222,7 @@ def data_main(argv=None):
                     shutil.rmtree(a.out / name, ignore_errors=True)
                     print(f"{raw}: {e}")
                     continue
-            record[name] = {"partition": part, "frame": raw.stem, "shoot": shoot}
+            record[name] = {"partition": part, "frame": raw.stem, "shoot": shoot, "content": content}
             synth.write_sources_record(a.out, record)
         counts = {p: sum(e["partition"] == p for e in record.values()) for p in ("train", "validation", "test")}
         print(json.dumps(counts))

@@ -100,7 +100,7 @@ def test_a_copied_frame_never_lands_in_two_partitions_across_runs(tmp_path, monk
     for shoot in ("a", "b"):
         (tmp_path / shoot).mkdir()
         (tmp_path / shoot / "IMG_1.CR2").write_bytes(b"x")
-    (tmp_path / "b" / "IMG_2.CR2").write_bytes(b"x")
+    (tmp_path / "b" / "IMG_2.CR2").write_bytes(b"another photo")
     develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
     record = develop(tmp_path, monkeypatch, [f"{tmp_path}/b=test"])
     assert {k: v["partition"] for k, v in record.items()} == {"a__IMG_1": "train", "b__IMG_2": "test"}
@@ -122,7 +122,7 @@ def test_a_refused_reassignment_develops_and_orphans_nothing(tmp_path, monkeypat
     import pytest
     for shoot in ("a", "b"):
         (tmp_path / shoot).mkdir()
-        (tmp_path / shoot / f"IMG_{shoot}.CR2").write_bytes(b"x")
+        (tmp_path / shoot / f"IMG_{shoot}.CR2").write_bytes(shoot.encode())
     develop(tmp_path, monkeypatch, [f"{tmp_path}/b=train"])
     with pytest.raises(SystemExit):
         develop(tmp_path, monkeypatch, [f"{tmp_path}/a=test", f"{tmp_path}/b=validation"])
@@ -156,7 +156,7 @@ def test_two_frames_never_share_an_output_name(tmp_path, monkeypatch):
     (tmp_path / "a__summer").mkdir()
     (tmp_path / "a__summer" / "IMG_1.CR2").write_bytes(b"x")
     (tmp_path / "a").mkdir()
-    (tmp_path / "a" / "summer__IMG_1.CR2").write_bytes(b"x")
+    (tmp_path / "a" / "summer__IMG_1.CR2").write_bytes(b"a different photo")
     develop(tmp_path, monkeypatch, [f"{tmp_path}/a__summer=train"])
     with pytest.raises(SystemExit):
         develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
@@ -209,3 +209,11 @@ def test_training_samples_are_reproducible_per_worker():
     for (xa, ya), (xb, yb), _ in zip(a, b, range(3)):
         assert torch.equal(xa, xb) and torch.equal(ya, yb)
         assert xa.shape == (4, 16, 16)
+
+
+def test_different_photos_sharing_a_file_name_are_both_kept(tmp_path, monkeypatch):
+    for shoot, content in (("a", b"first photo"), ("b", b"second photo")):
+        (tmp_path / shoot).mkdir()
+        (tmp_path / shoot / "IMG_0014.CR2").write_bytes(content)
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train", f"{tmp_path}/b=validation"])
+    assert {k: v["partition"] for k, v in record.items()} == {"a__IMG_0014": "train", "b__IMG_0014": "validation"}
