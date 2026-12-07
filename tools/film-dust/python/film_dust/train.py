@@ -16,7 +16,8 @@ Config (JSON):
               "ir_crops": {"positive": 0.5, "clean": 0.25, "hard": 0.25}},
      "augment": {"exposure": [0.8, 1.25]},
      "validation": {"synthetic": ["synth/validation"], "every": 250, "patience": 6,
-                    "select": "dice", "guard": {"recall_drop": 0.05, "grain_fp_per_mp": null}}}
+                    "select": "dice", "guard": {"recall_drop": 0.05, "grain_fp_per_mp": null,
+                                                "grain_fp_factor": 1.25}}}
 """
 from __future__ import annotations
 
@@ -247,6 +248,10 @@ def train(config_path: Path) -> dict:
                 passed &= metrics["recall"] >= baseline["recall"] - guard["recall_drop"]
             if baseline is not None and guard.get("grain_fp_per_mp") is not None:
                 passed &= metrics["grain_fp_per_mp"] <= guard["grain_fp_per_mp"]
+            if baseline is not None and guard.get("grain_fp_factor") is not None:
+                # Relative to the initial model, with one false pixel per megapixel of
+                # slack so a baseline of zero doesn't forbid every change.
+                passed &= metrics["grain_fp_per_mp"] <= baseline["grain_fp_per_mp"] * guard["grain_fp_factor"] + 1.0
             metrics["guard_passed"] = passed
             history.append(metrics)
             score = metrics[meta["selection"]] if passed else -np.inf
