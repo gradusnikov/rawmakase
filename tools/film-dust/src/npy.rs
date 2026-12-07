@@ -72,9 +72,34 @@ pub(crate) fn write<T: Element>(path: &Path, shape: &[usize], data: &[T]) -> Res
     for v in data {
         v.put(&mut out);
     }
-    let mut file = std::fs::File::create(path).with_context(|| format!("{}", path.display()))?;
-    file.write_all(&out)?;
-    Ok(())
+    write_atomic(path, &out)
+}
+
+/// Writes `bytes` to `path` whole or not at all: into a partial file beside it, synced,
+/// then renamed over `path`. A run stopped mid-write leaves no truncated file under
+/// the final name.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let partial = partial_path(path);
+    let mut file =
+        std::fs::File::create(&partial).with_context(|| format!("{}", partial.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&partial, path).with_context(|| format!("{}", path.display()))
+}
+
+/// `path` with `.partial` before its extension (`a.tif` → `a.partial.tif`), so a
+/// writer that picks its format by the extension still does.
+pub(crate) fn partial_path(path: &Path) -> std::path::PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = match path.extension() {
+        Some(ext) => format!("{stem}.partial.{}", ext.to_string_lossy()),
+        None => format!("{stem}.partial"),
+    };
+    path.with_file_name(name)
 }
 
 /// Reads an array of `T` from `path`, with its shape.
@@ -135,6 +160,14 @@ pub(crate) fn read<T: Element>(path: &Path) -> Result<(Vec<usize>, Vec<T>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_file_keeps_the_extension() {
+        assert_eq!(
+            partial_path(Path::new("/x/confidence.tif")),
+            Path::new("/x/confidence.partial.tif")
+        );
+    }
 
     #[test]
     fn arrays_round_trip() {

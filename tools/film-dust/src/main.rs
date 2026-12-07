@@ -374,8 +374,10 @@ fn meta(scan: &scanner::ScannerSamples, input: &Path) -> serde_json::Value {
 }
 
 fn write_json(path: &Path, value: &serde_json::Value) -> Result<()> {
-    std::fs::write(path, serde_json::to_string_pretty(value)? + "\n")
-        .with_context(|| format!("{}", path.display()))
+    npy::write_atomic(
+        path,
+        (serde_json::to_string_pretty(value)? + "\n").as_bytes(),
+    )
 }
 
 fn canonical(input: &Path, out: &Path, visible: bool, camera: CameraArgs) -> Result<()> {
@@ -515,11 +517,14 @@ fn predict(
     let buffer =
         image::ImageBuffer::<image::Luma<u16>, _>::from_raw(scan.width, scan.height, confidence)
             .context("the confidence map's size")?;
-    buffer.save(out.join("confidence.tif"))?;
+    save_atomic(&buffer, &out.join("confidence.tif"))?;
     if float {
         npy::write(&out.join("confidence.npy"), &[h, w], &floats)?;
     }
-    overlay(&values, buffer.as_raw(), w, h, threshold)?.save(out.join("overlay.png"))?;
+    save_atomic(
+        &overlay(&values, buffer.as_raw(), w, h, threshold)?,
+        &out.join("overlay.png"),
+    )?;
     let pack = model.pack();
     let mut info = meta(&scan, input);
     info["prediction"] = json!({
@@ -589,6 +594,31 @@ fn overlay(
 }
 
 /// The mask at `path`, `w` × `h`, as confidence in 0 to 1.
+/// Saves `image` to `path` whole or not at all ([`npy::write_atomic`]'s partial file and
+/// rename), in the format `path`'s extension names.
+fn save_atomic<I: SaveTo>(image: &I, path: &Path) -> Result<()> {
+    let partial = npy::partial_path(path);
+    image.save_to(&partial)?;
+    std::fs::File::open(&partial)?.sync_all()?;
+    std::fs::rename(&partial, path).with_context(|| format!("{}", path.display()))
+}
+
+/// What [`save_atomic`] can save.
+trait SaveTo {
+    fn save_to(&self, path: &Path) -> Result<()>;
+}
+
+impl<P, C> SaveTo for image::ImageBuffer<P, C>
+where
+    P: image::PixelWithColorType,
+    [P::Subpixel]: image::EncodableLayout,
+    C: std::ops::Deref<Target = [P::Subpixel]>,
+{
+    fn save_to(&self, path: &Path) -> Result<()> {
+        Ok(self.save(path)?)
+    }
+}
+
 fn read_mask(path: &Path, w: usize, h: usize) -> Result<Vec<f32>> {
     let values: Vec<f32> = match path.extension().and_then(|e| e.to_str()) {
         Some("npy") => match npy::read::<u8>(path) {
@@ -676,12 +706,16 @@ fn heal(
         .map(|v| (v.clamp(0., 1.) * 65535.).round() as u16)
         .collect();
     match channels {
-        3 => image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(scan.width, scan.height, samples)
-            .context("size")?
-            .save(out.join("healed.tif"))?,
-        _ => image::ImageBuffer::<image::Luma<u16>, _>::from_raw(scan.width, scan.height, samples)
-            .context("size")?
-            .save(out.join("healed.tif"))?,
+        3 => save_atomic(
+            &image::ImageBuffer::<image::Rgb<u16>, _>::from_raw(scan.width, scan.height, samples)
+                .context("size")?,
+            &out.join("healed.tif"),
+        )?,
+        _ => save_atomic(
+            &image::ImageBuffer::<image::Luma<u16>, _>::from_raw(scan.width, scan.height, samples)
+                .context("size")?,
+            &out.join("healed.tif"),
+        )?,
     }
     let bytes: Vec<u8> = mask
         .iter()

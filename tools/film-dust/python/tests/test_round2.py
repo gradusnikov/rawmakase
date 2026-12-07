@@ -217,3 +217,16 @@ def test_different_photos_sharing_a_file_name_are_both_kept(tmp_path, monkeypatc
         (tmp_path / shoot / "IMG_0014.CR2").write_bytes(content)
     record = develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train", f"{tmp_path}/b=validation"])
     assert {k: v["partition"] for k, v in record.items()} == {"a__IMG_0014": "train", "b__IMG_0014": "validation"}
+
+
+def test_a_development_cut_off_mid_write_is_done_again(tmp_path, monkeypatch):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "IMG_1.CR2").write_bytes(b"photo")
+    stale = tmp_path / "src" / "a__IMG_1"
+    stale.mkdir(parents=True)
+    for f in ("linear.npy", "meta.json"):
+        (stale / f).write_bytes(b"")
+    assert not synth.is_source(stale)
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
+    assert record["a__IMG_1"]["partition"] == "train"
+    assert synth.is_source(stale)

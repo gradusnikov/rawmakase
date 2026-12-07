@@ -21,6 +21,15 @@ from dataclasses import fields
 from pathlib import Path
 
 
+def complete(meta: Path) -> dict | None:
+    """The JSON at `meta` when it was written whole, else `None` (missing, empty or cut
+    off: an output whose run stopped before it finished)."""
+    try:
+        return json.loads(meta.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def data_main(argv=None):
     p = argparse.ArgumentParser(prog="film-dust-data")
     sub = p.add_subparsers(dest="command", required=True)
@@ -104,6 +113,9 @@ def data_main(argv=None):
                 print(f"{frame['id']}: skipped: {frame.get('native', {}).get('error') or frame.get('error')}")
                 continue
             can, ir, reg = (a.work / k / frame["id"] for k in ("canonical", "ir", "registration"))
+            if complete(can / "meta.json") is not None and (can / "intensity.npy").stat().st_size > 0 \
+                    and (not frame.get("usable_infrared") or complete(reg / "registration.json") is not None):
+                continue  # already prepared
             native.canonical(Path(frame["path"]), can, camera=bool(frame.get("native", {}).get("camera")))
             if frame.get("usable_infrared"):
                 native.ir_analysis(Path(frame["path"]), ir, a.strict, a.candidate)
@@ -209,8 +221,12 @@ def data_main(argv=None):
             # `meta.json` is written last: without it a folder is a failed development.
             # A complete folder is reused only for the RAW its own meta.json names.
             done = a.out / name / "meta.json"
-            if done.exists():
-                made_from = json.loads(done.read_text()).get("input")
+            made = complete(done)
+            if made is None and (a.out / name).exists():
+                import shutil
+                shutil.rmtree(a.out / name)  # cut off mid-write: develop it again
+            if made is not None:
+                made_from = made.get("input")
                 if made_from != str(raw):
                     raise SystemExit(f"{a.out / name} was developed from {made_from}, not {raw}; "
                                      "remove it or rename one of the RAWs")
