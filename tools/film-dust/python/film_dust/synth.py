@@ -326,7 +326,7 @@ def partition_of(name: str, salt: str = "film-dust") -> str:
 def is_source(path: Path) -> bool:
     """Whether `path` is a clean source: a developed RAW's folder or a linear image."""
     if path.is_dir():
-        return (path / "linear.npy").exists()
+        return (path / "linear.npy").exists() and (path / "meta.json").exists()
     return path.suffix.lower() in (".npy", ".tif", ".tiff")
 
 

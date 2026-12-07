@@ -83,6 +83,9 @@ def develop(tmp_path, monkeypatch, assign, reassign=False):
         out = Path(args[args.index("--out") + 1])
         out.mkdir(parents=True, exist_ok=True)
         np.save(out / "linear.npy", np.full((8, 8, 3), 0.2, np.float32))
+        if "fail" in str(args[1]):
+            raise RuntimeError("meta.json could not be written")
+        (out / "meta.json").write_text("{}")
         return ""
     monkeypatch.setattr(native, "run", fake)
     argv = ["develop-sources", "--out", str(tmp_path / "src"), "--assign", *assign]
@@ -134,6 +137,7 @@ def test_only_sources_are_taken_from_a_sources_folder(tmp_path):
     good = tmp_path / "shoot__1"
     good.mkdir()
     np.save(good / "linear.npy", np.full((8, 8, 3), 0.2, np.float32))
+    (good / "meta.json").write_text("{}")
     (tmp_path / "sources.json").write_text("{}")
     (tmp_path / "empty").mkdir()
     assert [p.name for p in sorted(tmp_path.iterdir()) if synth.is_source(p)] == ["shoot__1"]
@@ -145,3 +149,23 @@ def test_a_source_clipped_everywhere_gives_no_crop(tmp_path):
     np.save(d / "linear.npy", np.full((64, 64, 3), 0.2, np.float32))
     np.save(d / "clipped.npy", np.ones((64, 64), np.uint8))
     assert synth.load_source(d, np.random.default_rng(0), 64) is None
+
+
+def test_two_frames_never_share_an_output_name(tmp_path, monkeypatch):
+    import pytest
+    (tmp_path / "a__summer").mkdir()
+    (tmp_path / "a__summer" / "IMG_1.CR2").write_bytes(b"x")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "summer__IMG_1.CR2").write_bytes(b"x")
+    develop(tmp_path, monkeypatch, [f"{tmp_path}/a__summer=train"])
+    with pytest.raises(SystemExit):
+        develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
+
+
+def test_a_failed_development_leaves_nothing_usable(tmp_path, monkeypatch):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "fail_1.CR2").write_bytes(b"x")
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/a=test"])
+    assert record == {}
+    assert (tmp_path / "src" / "sources.json").exists()
+    assert not (tmp_path / "src" / "a__fail_1").exists()

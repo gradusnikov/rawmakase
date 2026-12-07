@@ -142,6 +142,9 @@ def data_main(argv=None):
         from . import native, synth
         a.out.mkdir(parents=True, exist_ok=True)
         record = synth.read_sources_record(a.out)
+        # The record exists before anything is developed: a folder with a record never
+        # gives an unrecorded source a partition (`synth.source_partition`).
+        synth.write_sources_record(a.out, record)
         # Frames already developed, by frame name (the RAW's file name without its
         # folder): a copy in another shoot's folder, in this run or an earlier one,
         # stays with its first shoot and partition.
@@ -161,6 +164,12 @@ def data_main(argv=None):
                     print(f"{raw}: skipped, same frame as {seen[raw.stem]}")
                     continue
                 seen[raw.stem] = name
+                known = record.get(name)
+                if known and (known["frame"], known["shoot"]) != (raw.stem, shoot):
+                    raise SystemExit(f"{raw} would be developed as {name}, which is already frame "
+                                     f"{known['frame']} of shoot {known['shoot']}. Nothing was developed.")
+                if any(n == name and r != raw for r, n, _, _ in plan):
+                    raise SystemExit(f"{raw} and another RAW would both be developed as {name}. Nothing was developed.")
                 earlier = record.get(name, {}).get("partition", part)
                 if earlier != part and not a.reassign:
                     raise SystemExit(f"{name} is already a {earlier} source; pass --reassign to move it "
@@ -169,10 +178,13 @@ def data_main(argv=None):
         # Every conflict is found before anything is developed; each source is recorded
         # as soon as it exists, so none is ever left without its partition.
         for raw, name, shoot, part in plan:
-            if not (a.out / name / "linear.npy").exists():
+            # `meta.json` is written last: without it a folder is a failed development.
+            if not (a.out / name / "meta.json").exists():
                 try:
                     native.run("develop-source", raw, "--out", a.out / name)
                 except RuntimeError as e:
+                    import shutil
+                    shutil.rmtree(a.out / name, ignore_errors=True)
                     print(f"{raw}: {e}")
                     continue
             record[name] = {"partition": part, "frame": raw.stem, "shoot": shoot}
