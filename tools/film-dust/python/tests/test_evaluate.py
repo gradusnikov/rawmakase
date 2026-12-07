@@ -73,3 +73,26 @@ def test_a_defect_ringed_by_ignored_pixels_can_still_be_found():
     c[29:35, 29:35] = 0.9        # covers the defect and spills into its ring
     r = evaluate.score_region(a, c, 0.5, halo=4, tolerance=3)
     assert (r["defects"], r["found"], r["false"]) == (1, 1, 0)
+
+
+def test_an_unbound_review_is_reported_not_silently_dropped(tmp_path):
+    import json
+    from PIL import Image
+    from film_dust import crops
+    regions_dir = tmp_path / "work" / "regions" / "validation"
+    (regions_dir / "annotations").mkdir(parents=True)
+    stamp = tmp_path / "work" / "canonical" / "f" / "prepared.json"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text('{"sha256": "x"}')
+    regions = [{"id": "f-0", "frame": "f", "x": 0, "y": 0, "size": 16, "stratum": "random"}]
+    (regions_dir / "regions.json").write_text(json.dumps({"regions": regions}))
+    Image.fromarray(np.zeros((16, 16), np.uint8)).save(regions_dir / "annotations" / "f-0.label.png")
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"groups": {"g": {"frames": ["f"]}}, "frames": {"f": "validation"}}))
+    (tmp_path / "pred" / "f").mkdir(parents=True)
+    np.save(tmp_path / "pred" / "f" / "confidence.npy", np.zeros((16, 16), np.float32))
+    crops.mark_reviewed(regions_dir, ["f-0"], "tester")
+    stamp.unlink()
+    report = evaluate.evaluate(regions_dir / "regions.json", regions_dir / "annotations", split,
+                               tmp_path / "pred", None, 0.5, 2, 3, True)
+    assert report["coverage"]["unbound"] == 1 and report["not_scored"]["unbound"] == ["f-0"]

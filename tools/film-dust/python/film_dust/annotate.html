@@ -104,7 +104,7 @@ const S = {
   // loadId names the region shown (results for another are dropped); rev counts edits,
   // so a save only clears `dirty` when nothing changed while it was in flight; busy
   // runs one save or navigation at a time.
-  loads: 0, loadId: 0, rev: 0, busy: false,
+  loads: 0, loadId: 0, rev: 0, busy: false, loading: false,
   tool: "brush", cls: 1, brush: 4, tol: 0.12, dil: 1, alpha: 0.45, hide: false,
   positive: true, black: 0, white: 1, gamma: 1,
   scale: 1, ox: 0, oy: 0, full: false,
@@ -154,12 +154,18 @@ async function go(i) {
   if (i < 0 || i >= S.queue.length) return;
   if (S.dirty && !(await save(false, true))) return;
   const id = ++S.loads;
-  const m = await (await api(`/api/region/${i}/meta`)).json();
-  const [c, o, l] = await Promise.all([
-    api(`/api/region/${i}/context`).then(r => r.arrayBuffer()),
-    api(`/api/region/${i}/overview`).then(r => r.arrayBuffer()),
-    api(`/api/region/${i}/label`).then(r => r.arrayBuffer()),
-  ]);
+  // No edits while the next region loads: they would be painted on a region about to be
+  // replaced. (Grow results arriving meanwhile are dropped too.)
+  S.loading = true; S.painting = false; S.poly = []; draw();
+  let m, c, o, l;
+  try {
+    m = await (await api(`/api/region/${i}/meta`)).json();
+    [c, o, l] = await Promise.all([
+      api(`/api/region/${i}/context`).then(r => r.arrayBuffer()),
+      api(`/api/region/${i}/overview`).then(r => r.arrayBuffer()),
+      api(`/api/region/${i}/label`).then(r => r.arrayBuffer()),
+    ]);
+  } finally { S.loading = false; }
   if (id !== S.loads) return;            // superseded by a later load
   // Everything about the region is published together, only now it is all here.
   S.index = i; S.loadId = id; S.rev = 0;
@@ -317,7 +323,7 @@ async function growAt(x, y) {
   const id = S.loadId, cls = S.cls, dil = S.dil;
   const r = await api(`/api/region/${S.index}/grow?x=${Math.floor(x)}&y=${Math.floor(y)}&tolerance=${S.tol}`);
   let m = new Uint8Array(await r.arrayBuffer());
-  if (id !== S.loadId) return;           // the region changed meanwhile: drop it
+  if (id !== S.loadId || S.loading) return;   // the region changed or is changing: drop it
   let count = m.reduce((a, b) => a + b, 0);
   if (!count) { toast("Nothing above the tolerance there (or a flood): lower or raise the tolerance"); return; }
   for (let d = 0; d < dil; d++) {
@@ -336,6 +342,7 @@ async function growAt(x, y) {
 view.addEventListener("contextmenu", e => e.preventDefault());
 view.addEventListener("mousedown", e => {
   if (!S.meta) return;
+  if (S.loading && e.button === 0) { toast("Loading the next region"); return; }
   if (e.button === 1 || e.button === 2) { S.panning = [e.offsetX, e.offsetY, S.ox, S.oy]; return; }
   if (S.full || e.button !== 0) return;
   const [x, y] = toLabel(e.offsetX, e.offsetY);
@@ -347,12 +354,15 @@ view.addEventListener("mousedown", e => {
     S.poly.push([cx, cy]); draw();
   } else if (S.tool === "grow" && inBox(x, y)) growAt(x, y).catch(err => toast(err.message));
 });
-view.addEventListener("dblclick", () => { if (S.tool === "poly") fillPoly(); });
+view.addEventListener("dblclick", () => { if (S.tool === "poly" && !S.loading) fillPoly(); });
 window.addEventListener("mouseup", () => { S.painting = false; S.panning = null; S.last = null; });
 view.addEventListener("mousemove", e => {
   S.mouse = [e.offsetX, e.offsetY];
   if (S.panning) { const [sx, sy, ox, oy] = S.panning; S.ox = ox - (e.offsetX - sx) / S.scale; S.oy = oy - (e.offsetY - sy) / S.scale; }
-  else if (S.painting) { const [x, y] = toLabel(e.offsetX, e.offsetY); strokeTo(x, y); renderLabel(); return; }
+  else if (S.painting && !S.loading) {
+    // Every part of a stroke is an edit: a save in flight won't count as covering it.
+    const [x, y] = toLabel(e.offsetX, e.offsetY); strokeTo(x, y); S.rev++; S.dirty = true; renderLabel(); return;
+  }
   draw();
 });
 view.addEventListener("mouseleave", () => { S.mouse = null; draw(); });
@@ -438,7 +448,7 @@ window.addEventListener("keydown", e => {
   // A held key repeats: never let a repeat save, review or move on.
   if (e.repeat && ["Enter", "c", "C", "s", "S", "n", "N", "p", "P", "u", "U"].includes(k)) { e.preventDefault(); return; }
   if (k === " ") { e.preventDefault(); if (!S.hide) { S.hide = true; draw(); } return; }
-  if ((k === "z" || k === "Z") ) { e.preventDefault(); if (S.undo.length) { S.label = S.undo.pop(); changed(); } return; }
+  if ((k === "z" || k === "Z") ) { e.preventDefault(); if (S.undo.length && !S.loading) { S.label = S.undo.pop(); changed(); } return; }
   const act = {
     "1": () => setCls(1), "2": () => setCls(2), "0": () => setCls(0), "e": () => setCls(0),
     "b": () => setTool("brush"), "l": () => setTool("poly"), "g": () => setTool("grow"),

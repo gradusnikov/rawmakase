@@ -612,8 +612,11 @@ def test_generation_validates_even_with_a_warm_model_cache():
 
 def _m(recall, precision, pos, gfp=100.0, clean=1.0):
     dice = 2 * recall * precision / max(recall + precision, 1e-12)
+    tp = round(recall * pos)
+    fp = round(tp / precision - tp) if precision > 0 else round(gfp * clean)
     return {"recall": recall, "precision": precision, "dice": dice, "positive_px": pos,
-            "grain_fp_per_mp": gfp, "clean_megapixels": clean}
+            "grain_fp_per_mp": gfp, "clean_megapixels": clean,
+            "counts": {"tp": tp, "fp": fp, "fn": pos - tp, "fp_clean": 0, "clean_px": 0}}
 
 
 def test_macro_selection_counts_each_primary_set_once():
@@ -695,3 +698,14 @@ def test_a_review_without_its_source_stamp_is_unbound(tmp_path):
     crops.mark_reviewed(regions_dir, ["f-random"], "tester", canonical_root=elsewhere)
     assert crops.review_status(regions_dir, [region], canonical_root=elsewhere)["f-random"] == "reviewed"
     assert crops.review_status(regions_dir, [region])["f-random"] == "unbound"
+
+
+
+def test_every_selection_metric_pools_primary_counts_only():
+    from film_dust import train
+    metrics = {"strata": {"a": {**_m(1.0, 1.0, 100), "counts": {"tp": 100, "fp": 0, "fn": 0, "fp_clean": 0, "clean_px": 0}},
+                          "grain": {**_m(0, 0, 0), "counts": {"tp": 0, "fp": 900, "fn": 0, "fp_clean": 900, "clean_px": 1000}},
+                          "stress": {**_m(0.5, 0.1, 1000), "counts": {"tp": 500, "fp": 4500, "fn": 500, "fp_clean": 0, "clean_px": 0}}}}
+    assert abs(train.selection_score(metrics, ["a", "grain"], "dice") - 200 / 1100) < 1e-9   # grain's false positives count
+    assert train.selection_score(metrics, ["a"], "recall") == 1.0                             # stress excluded
+    assert train.selection_score(metrics, ["a"], "precision") == 1.0

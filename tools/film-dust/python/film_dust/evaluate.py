@@ -142,7 +142,7 @@ def evaluate(regions_path: Path, annotations: Path, split_path: Path, prediction
     if annotations.resolve() != (regions_path.parent / "annotations").resolve():
         raise SystemExit("the annotations must be the regions' own folder, where their review record is kept")
     status = review_status(regions_path.parent, regions["regions"])
-    states = {s: sorted(r for r, v in status.items() if v == s) for s in ("reviewed", "unreviewed", "changed", "invalid")}
+    states = {s: sorted(r for r, v in status.items() if v == s) for s in ("reviewed", "unreviewed", "changed", "unbound", "invalid")}
     coverage = {"regions": len(status), **{s: len(v) for s, v in states.items()}}
     if not partial and len(states["reviewed"]) != len(status):
         raise SystemExit(f"not every region is reviewed: {json.dumps(coverage)}; mark finished regions with "

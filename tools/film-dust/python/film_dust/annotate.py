@@ -188,8 +188,13 @@ class Session:
         if label.size != r["size"] ** 2:
             raise ValueError(f"expected {r['size'] ** 2} label bytes, got {label.size}")
         with self.lock:
-            if identity != self.identity(r):
-                raise Stale(f"{r['id']} or its frame's source changed since the page loaded it: reload the region")
+            # Against the manifest on disk too: `mark_reviewed` binds the review to that, so
+            # it must be the very region the page showed.
+            doc = json.loads((self.regions_dir / "regions.json").read_text())
+            current = next((c for c in doc["regions"] if c["id"] == r["id"]), None)
+            if identity != self.identity(r) or current is None or self.identity(current) != identity:
+                raise Stale(f"{r['id']} or its frame's source changed since the page loaded it: restart the tool "
+                            f"and reload the region")
             save_label(self.label_path(r), label.reshape(r["size"], r["size"]).copy(), r["size"])
             if reviewed:
                 crops.mark_reviewed(self.regions_dir, [r["id"]], self.reviewer)

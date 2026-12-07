@@ -216,9 +216,56 @@ def test_the_page_never_applies_an_action_to_the_wrong_region(server):
         page.evaluate("S.dirty = false")
         # ...but delayed, asked on region 1 and answered after moving to region 2, it is dropped.
         page.route("**/grow*", lambda route: (page.wait_for_timeout(600), route.continue_()))
-        page.evaluate("growAt(256, 256).catch(() => {})")
+        page.evaluate("() => { growAt(256, 256).catch(() => {}); }")   # not awaited: navigation overlaps it
         page.keyboard.press("n")
         page.wait_for_function("S.index === 2 && !S.busy")
         page.wait_for_timeout(1200)
         assert page.evaluate("S.dirty") is False and page.evaluate("S.label.every(v => v === 0)")
         browser.close()
+
+
+
+def test_edits_during_a_load_and_stroke_continuations_are_never_lost(server):
+    sync_api = pytest.importorskip("playwright.sync_api")
+    base, session = server
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:
+            pytest.skip(str(e))
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        page.goto(base + "/")
+        page.wait_for_function("S.meta !== null && S.index === 0 && !S.busy")
+        # Slow the next region's label, start moving on, and try to paint meanwhile.
+        page.route("**/region/1/label", lambda route: (page.wait_for_timeout(800), route.continue_()))
+        page.keyboard.press("n")
+        page.wait_for_function("S.loading")
+        box = page.locator("#view").bounding_box()
+        cx, cy = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        page.mouse.click(cx, cy)
+        assert page.evaluate("S.label.every(v => v === 0) && !S.dirty")    # refused while loading
+        page.wait_for_function("S.index === 1 && !S.busy")
+        page.unroute("**/region/1/label")
+        # A stroke continued while a draft save is in flight stays unsaved.
+        page.route("**/label?*", lambda route: (page.wait_for_timeout(600), route.continue_()))
+        page.mouse.move(cx, cy)
+        page.mouse.down()
+        page.keyboard.press("s")
+        page.mouse.move(cx + 40, cy + 30, steps=8)
+        page.mouse.up()
+        page.wait_for_function("!S.busy")
+        assert page.evaluate("S.dirty") is True
+        browser.close()
+
+
+def test_a_region_redefined_on_disk_is_not_certified(server, work):
+    base, session = server
+    path, _ = work
+    meta = json.loads(get(base + "/api/region/0/meta"))
+    manifest = path / "regions" / "validation" / "regions.json"
+    doc = json.loads(manifest.read_text())
+    doc["regions"] = [{**r, "x": r["x"] + 4} if r["id"] == meta["id"] else r for r in doc["regions"]]
+    manifest.write_text(json.dumps(doc))
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(base, 0, np.zeros(512 * 512, np.uint8).tobytes(), session, meta["identity"])
+    assert e.value.code == 409

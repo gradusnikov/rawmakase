@@ -258,7 +258,7 @@ def evaluate_synthetic(model, dirs: list[Path], device, threshold: float = 0.5) 
     precision = tp / max(tp + fp, 1)
     return {"recall": recall, "precision": precision, "dice": 2 * tp / max(2 * tp + fp + fn, 1),
             "grain_fp_per_mp": fp_clean / max(clean_px, 1) * 1e6, "clean_megapixels": clean_px / 1e6,
-            "positive_px": tp + fn}
+            "positive_px": tp + fn, "counts": {"tp": tp, "fp": fp, "fn": fn, "fp_clean": fp_clean, "clean_px": clean_px}}
 
 
 def evaluate_sets(model, names: list[str], dirs: list[Path], device) -> dict:
@@ -269,20 +269,17 @@ def evaluate_sets(model, names: list[str], dirs: list[Path], device) -> dict:
 
 
 def selection_score(metrics: dict, primary: list[str], select: str) -> float:
-    """The score a checkpoint is chosen by: "macro", the mean dice of the primary sets that
-    hold defects (each set counts once, however many defect pixels it has, so a crowded
-    stress set can't dominate); or a pooled metric's name ("dice"), pooled over the primary
-    sets' defect pixels."""
+    """The score a checkpoint is chosen by, from the primary sets only: "macro", the mean
+    dice of the primary sets that hold defects (each set counts once, however many defect
+    pixels it has, so a crowded stress set can't dominate); or "dice", "recall" or
+    "precision" pooled from the primary sets' pixel counts."""
     sets = [metrics["strata"][n] for n in primary]
     if select == "macro":
         with_defects = [m["dice"] for m in sets if m["positive_px"] > 0]
         return float(np.mean(with_defects)) if with_defects else -np.inf
-    if select == "dice" and len(primary) < len(metrics["strata"]):
-        tp = sum(m["recall"] * m["positive_px"] for m in sets)
-        pos = sum(m["positive_px"] for m in sets)
-        pred = sum(m["recall"] * m["positive_px"] / max(m["precision"], 1e-12) for m in sets if m["precision"] > 0)
-        return 2 * tp / max(pos + pred, 1e-12)
-    return metrics[select]
+    tp, fp, fn = (sum(m["counts"][k] for m in sets) for k in ("tp", "fp", "fn"))
+    return {"dice": 2 * tp / max(2 * tp + fp + fn, 1), "recall": tp / max(tp + fn, 1),
+            "precision": tp / max(tp + fp, 1)}[select]
 
 
 def guard_failures(metrics: dict, baseline: dict | None, guard: dict | None) -> list[str]:
