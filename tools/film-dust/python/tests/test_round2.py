@@ -46,7 +46,8 @@ def test_grain_is_measured_on_flat_blocks_only():
 def test_recorded_source_partitions_win_over_the_hash(tmp_path):
     for name in ("shootA__1", "shootB__2"):
         (tmp_path / name).mkdir()
-    (tmp_path / "sources.json").write_text(json.dumps({"shootA__1": "validation", "shootB__2": "test"}))
+    (tmp_path / "sources.json").write_text(json.dumps({"shootA__1": "validation",
+                                                       "shootB__2": {"partition": "test", "frame": "2", "shoot": "shootB"}}))
     assert synth.source_partition(tmp_path / "shootA__1") == "validation"
     assert synth.source_partition(tmp_path / "shootB__2") == "test"
 
@@ -99,10 +100,34 @@ def test_a_copied_frame_never_lands_in_two_partitions_across_runs(tmp_path, monk
     (tmp_path / "b" / "IMG_2.CR2").write_bytes(b"x")
     develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
     record = develop(tmp_path, monkeypatch, [f"{tmp_path}/b=test"])
-    assert record == {"a__IMG_1": "train", "b__IMG_2": "test"}
+    assert {k: v["partition"] for k, v in record.items()} == {"a__IMG_1": "train", "b__IMG_2": "test"}
     with pytest.raises(SystemExit):
         develop(tmp_path, monkeypatch, [f"{tmp_path}/a=validation"])
-    assert develop(tmp_path, monkeypatch, [f"{tmp_path}/a=validation"], reassign=True)["a__IMG_1"] == "validation"
+    assert develop(tmp_path, monkeypatch, [f"{tmp_path}/a=validation"], reassign=True)["a__IMG_1"]["partition"] == "validation"
+
+
+def test_shoot_names_with_double_underscores_keep_frame_identity(tmp_path, monkeypatch):
+    for shoot in ("a__summer", "b"):
+        (tmp_path / shoot).mkdir()
+        (tmp_path / shoot / "IMG_1.CR2").write_bytes(b"x")
+    develop(tmp_path, monkeypatch, [f"{tmp_path}/a__summer=train"])
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/b=test"])
+    assert list(record) == ["a__summer__IMG_1"]
+
+
+def test_a_refused_reassignment_develops_and_orphans_nothing(tmp_path, monkeypatch):
+    import pytest
+    for shoot in ("a", "b"):
+        (tmp_path / shoot).mkdir()
+        (tmp_path / shoot / f"IMG_{shoot}.CR2").write_bytes(b"x")
+    develop(tmp_path, monkeypatch, [f"{tmp_path}/b=train"])
+    with pytest.raises(SystemExit):
+        develop(tmp_path, monkeypatch, [f"{tmp_path}/a=test", f"{tmp_path}/b=validation"])
+    assert not (tmp_path / "src" / "a__IMG_a").exists()
+    # A developed folder the record doesn't name is never used.
+    (tmp_path / "src" / "stray__1").mkdir()
+    np.save(tmp_path / "src" / "stray__1" / "linear.npy", np.zeros((8, 8, 3), np.float32))
+    assert synth.source_partition(tmp_path / "src" / "stray__1") is None
 
 
 def test_only_sources_are_taken_from_a_sources_folder(tmp_path):

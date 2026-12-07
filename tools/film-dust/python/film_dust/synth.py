@@ -330,14 +330,37 @@ def is_source(path: Path) -> bool:
     return path.suffix.lower() in (".npy", ".tif", ".tiff")
 
 
-def source_partition(path: Path) -> str:
-    """A source's partition: the one `develop-sources` recorded for its shoot in the
-    folder's `sources.json`, else a stable hash of its name."""
-    record = path.parent / "sources.json"
-    if record.exists():
-        assigned = json.loads(record.read_text()).get(path.name)
-        if assigned:
-            return assigned
+RECORD = "sources.json"
+
+
+def read_sources_record(folder: Path) -> dict[str, dict]:
+    """Developed sources by folder name: partition, frame and shoot. An older record's
+    bare partition strings are read with the frame taken from the name."""
+    path = folder / RECORD
+    if not path.exists():
+        return {}
+    out = {}
+    for name, entry in json.loads(path.read_text()).items():
+        if isinstance(entry, str):
+            entry = {"partition": entry, "frame": name.rsplit("__", 1)[-1], "shoot": name.rsplit("__", 1)[0]}
+        out[name] = entry
+    return out
+
+
+def write_sources_record(folder: Path, record: dict[str, dict]) -> None:
+    tmp = folder / (RECORD + ".tmp")
+    tmp.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+    tmp.replace(folder / RECORD)
+
+
+def source_partition(path: Path) -> str | None:
+    """A source's partition: the one `develop-sources` recorded for it in its folder's
+    record. A source in a folder with a record but missing from it has none and is never
+    used; only a folder without any record falls back to a stable hash of the name."""
+    record = read_sources_record(path.parent)
+    if record or (path.parent / RECORD).exists():
+        entry = record.get(path.name)
+        return entry["partition"] if entry else None
     return partition_of(path.stem)
 
 

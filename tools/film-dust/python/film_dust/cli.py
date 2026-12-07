@@ -139,13 +139,14 @@ def data_main(argv=None):
         print(json.dumps(stats))
 
     elif a.command == "develop-sources":
-        from . import native
+        from . import native, synth
         a.out.mkdir(parents=True, exist_ok=True)
-        record_path = a.out / "sources.json"
-        record = json.loads(record_path.read_text()) if record_path.exists() else {}
-        # Frames already developed, by frame name: a copy in another shoot's folder,
-        # in this run or an earlier one, stays with its first shoot and partition.
-        seen: dict[str, str] = {name.split("__", 1)[1]: name for name in record if "__" in name}
+        record = synth.read_sources_record(a.out)
+        # Frames already developed, by frame name (the RAW's file name without its
+        # folder): a copy in another shoot's folder, in this run or an earlier one,
+        # stays with its first shoot and partition.
+        seen = {entry["frame"]: name for name, entry in record.items()}
+        plan = []
         for item in a.assign:
             folder, part = item.rsplit("=", 1)
             if part not in ("train", "validation", "test"):
@@ -157,21 +158,26 @@ def data_main(argv=None):
             for raw in raws:
                 name = f"{shoot}__{raw.stem}"
                 if raw.stem in seen and seen[raw.stem] != name:
-                    print(f"{raw}: skipped, same frame as {seen[raw.stem]} ({record.get(seen[raw.stem])})")
+                    print(f"{raw}: skipped, same frame as {seen[raw.stem]}")
                     continue
                 seen[raw.stem] = name
-                if record.get(name, part) != part and not a.reassign:
-                    raise SystemExit(f"{name} is already a {record[name]} source; pass --reassign to move it "
-                                     "(only before any synthetic set was made from it)")
-                if not (a.out / name / "linear.npy").exists():
-                    try:
-                        native.run("develop-source", raw, "--out", a.out / name)
-                    except RuntimeError as e:
-                        print(f"{raw}: {e}")
-                        continue
-                record[name] = part
-        record_path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
-        counts = {p: sum(v == p for v in record.values()) for p in ("train", "validation", "test")}
+                earlier = record.get(name, {}).get("partition", part)
+                if earlier != part and not a.reassign:
+                    raise SystemExit(f"{name} is already a {earlier} source; pass --reassign to move it "
+                                     "(only before any synthetic set was made from it). Nothing was developed.")
+                plan.append((raw, name, shoot, part))
+        # Every conflict is found before anything is developed; each source is recorded
+        # as soon as it exists, so none is ever left without its partition.
+        for raw, name, shoot, part in plan:
+            if not (a.out / name / "linear.npy").exists():
+                try:
+                    native.run("develop-source", raw, "--out", a.out / name)
+                except RuntimeError as e:
+                    print(f"{raw}: {e}")
+                    continue
+            record[name] = {"partition": part, "frame": raw.stem, "shoot": shoot}
+            synth.write_sources_record(a.out, record)
+        counts = {p: sum(e["partition"] == p for e in record.values()) for p in ("train", "validation", "test")}
         print(json.dumps(counts))
     elif a.command == "grain-calibrate":
         import random
