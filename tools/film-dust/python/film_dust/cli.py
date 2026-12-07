@@ -67,6 +67,7 @@ def data_main(argv=None):
     s.add_argument("--assign", nargs="+", required=True, metavar="FOLDER=PARTITION",
                    help="each shoot folder and the partition all its frames go to")
     s.add_argument("--limit", type=int, default=0, help="frames per shoot, at most (0: all)")
+    s.add_argument("--reassign", action="store_true", help="allow moving developed sources to another partition")
     s = sub.add_parser("grain-calibrate", help="fit the generator's grain ranges to training frames of one film kind")
     s.add_argument("--work", type=Path, required=True)
     s.add_argument("--inventory", type=Path, required=True)
@@ -142,7 +143,9 @@ def data_main(argv=None):
         a.out.mkdir(parents=True, exist_ok=True)
         record_path = a.out / "sources.json"
         record = json.loads(record_path.read_text()) if record_path.exists() else {}
-        seen: dict[str, str] = {}
+        # Frames already developed, by frame name: a copy in another shoot's folder,
+        # in this run or an earlier one, stays with its first shoot and partition.
+        seen: dict[str, str] = {name.split("__", 1)[1]: name for name in record if "__" in name}
         for item in a.assign:
             folder, part = item.rsplit("=", 1)
             if part not in ("train", "validation", "test"):
@@ -152,12 +155,14 @@ def data_main(argv=None):
                 raws = raws[:a.limit]
             shoot = Path(folder).name.replace(" ", "_")
             for raw in raws:
-                if raw.stem in seen:
-                    # A frame copied into another shoot's folder stays with its first.
-                    print(f"{raw}: skipped, same frame as {seen[raw.stem]}")
-                    continue
-                seen[raw.stem] = str(raw)
                 name = f"{shoot}__{raw.stem}"
+                if raw.stem in seen and seen[raw.stem] != name:
+                    print(f"{raw}: skipped, same frame as {seen[raw.stem]} ({record.get(seen[raw.stem])})")
+                    continue
+                seen[raw.stem] = name
+                if record.get(name, part) != part and not a.reassign:
+                    raise SystemExit(f"{name} is already a {record[name]} source; pass --reassign to move it "
+                                     "(only before any synthetic set was made from it)")
                 if not (a.out / name / "linear.npy").exists():
                     try:
                         native.run("develop-source", raw, "--out", a.out / name)

@@ -118,7 +118,7 @@ def procedural_scene(rng: np.random.Generator, size: int) -> np.ndarray:
     return scene
 
 
-def load_source(path: Path, rng: np.random.Generator, size: int) -> np.ndarray:
+def load_source(path: Path, rng: np.random.Generator, size: int) -> np.ndarray | None:
     """A random `size` crop of a linear source, mixed to grey with random weights. A
     folder is a RAW developed by `film-dust develop-source`: its `linear.npy`, with
     crops touching clipped pixels avoided and isolated hot pixels replaced by their
@@ -133,6 +133,8 @@ def load_source(path: Path, rng: np.random.Generator, size: int) -> np.ndarray:
             y0, x0 = rng.integers(0, h - size + 1), rng.integers(0, wd - size + 1)
             if clipped is None or not np.asarray(clipped[y0:y0 + size, x0:x0 + size]).any():
                 break
+        else:
+            return None  # no crop free of clipping was found: the caller takes another source
         rgb = np.asarray(img[y0:y0 + size, x0:x0 + size], np.float64)
         grey = rgb @ rng.dirichlet([2.0, 2.0, 2.0])
         med = ndimage.median_filter(grey, 3)
@@ -281,10 +283,15 @@ def labels_from(clean: np.ndarray, damaged: np.ndarray, coverage: np.ndarray, cf
 def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemplars: list[Path],
              partition: str) -> dict:
     scene_rng = sample_rng(seed, index, "scene", partition)
+    scene, source = None, "procedural"
     if sources and scene_rng.random() < 0.8:
-        src = sources[int(scene_rng.integers(len(sources)))]
-        scene, source = load_source(src, scene_rng, cfg.size), src.name
-    else:
+        for _ in range(5):
+            src = sources[int(scene_rng.integers(len(sources)))]
+            scene = load_source(src, scene_rng, cfg.size)
+            if scene is not None:
+                source = src.name
+                break
+    if scene is None:
         scene, source = procedural_scene(scene_rng, cfg.size), "procedural"
     film_rng = sample_rng(seed, index, "film", partition)
     transmission, film = negative(scene, film_rng, cfg)
@@ -316,6 +323,13 @@ def partition_of(name: str, salt: str = "film-dust") -> str:
     return "train" if v < 70 else ("validation" if v < 85 else "test")
 
 
+def is_source(path: Path) -> bool:
+    """Whether `path` is a clean source: a developed RAW's folder or a linear image."""
+    if path.is_dir():
+        return (path / "linear.npy").exists()
+    return path.suffix.lower() in (".npy", ".tif", ".tiff")
+
+
 def source_partition(path: Path) -> str:
     """A source's partition: the one `develop-sources` recorded for its shoot in the
     folder's `sources.json`, else a stable hash of its name."""
@@ -343,7 +357,7 @@ def run(out: Path, count: int, seed: int, cfg: SynthConfig, partition: str,
     exemplars, into `out/NNNNNN.npz` with `out/samples.jsonl` and `out/config.json`.
     Each sample depends only on its index and the seed, so `jobs` processes give the
     same files as one."""
-    sources = [s for s in sources if source_partition(s) == partition]
+    sources = [s for s in sources if is_source(s) and source_partition(s) == partition]
     exemplars = [e for e in exemplars if partition_of(e.stem, "exemplar") == partition]
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps({"config": asdict(cfg), "seed": seed, "partition": partition,

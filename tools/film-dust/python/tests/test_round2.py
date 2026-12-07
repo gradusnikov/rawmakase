@@ -1,5 +1,6 @@
 """Silver B&W rolls, stratified splits, grain statistics and developed sources."""
 import json
+from pathlib import Path
 
 import numpy as np
 
@@ -68,7 +69,54 @@ def test_a_developed_source_avoids_clipped_pixels(tmp_path):
     rgb[64, 64] = 50.0  # a hot pixel
     np.save(d / "linear.npy", rgb)
     clipped = np.zeros((128, 128), np.uint8)
-    clipped[:, :64] = 1
+    clipped[:, :24] = 1
     np.save(d / "clipped.npy", clipped)
     crop = synth.load_source(d, np.random.default_rng(0), 64)
     assert crop.shape == (64, 64) and crop.max() < 2
+
+
+def develop(tmp_path, monkeypatch, assign, reassign=False):
+    from film_dust import cli, native
+
+    def fake(*args):
+        out = Path(args[args.index("--out") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        np.save(out / "linear.npy", np.full((8, 8, 3), 0.2, np.float32))
+        return ""
+    monkeypatch.setattr(native, "run", fake)
+    argv = ["develop-sources", "--out", str(tmp_path / "src"), "--assign", *assign]
+    if reassign:
+        argv.append("--reassign")
+    cli.data_main(argv)
+    return json.loads((tmp_path / "src" / "sources.json").read_text())
+
+
+def test_a_copied_frame_never_lands_in_two_partitions_across_runs(tmp_path, monkeypatch):
+    import pytest
+    for shoot in ("a", "b"):
+        (tmp_path / shoot).mkdir()
+        (tmp_path / shoot / "IMG_1.CR2").write_bytes(b"x")
+    (tmp_path / "b" / "IMG_2.CR2").write_bytes(b"x")
+    develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/b=test"])
+    assert record == {"a__IMG_1": "train", "b__IMG_2": "test"}
+    with pytest.raises(SystemExit):
+        develop(tmp_path, monkeypatch, [f"{tmp_path}/a=validation"])
+    assert develop(tmp_path, monkeypatch, [f"{tmp_path}/a=validation"], reassign=True)["a__IMG_1"] == "validation"
+
+
+def test_only_sources_are_taken_from_a_sources_folder(tmp_path):
+    good = tmp_path / "shoot__1"
+    good.mkdir()
+    np.save(good / "linear.npy", np.full((8, 8, 3), 0.2, np.float32))
+    (tmp_path / "sources.json").write_text("{}")
+    (tmp_path / "empty").mkdir()
+    assert [p.name for p in sorted(tmp_path.iterdir()) if synth.is_source(p)] == ["shoot__1"]
+
+
+def test_a_source_clipped_everywhere_gives_no_crop(tmp_path):
+    d = tmp_path / "shoot__1"
+    d.mkdir()
+    np.save(d / "linear.npy", np.full((64, 64, 3), 0.2, np.float32))
+    np.save(d / "clipped.npy", np.ones((64, 64), np.uint8))
+    assert synth.load_source(d, np.random.default_rng(0), 64) is None

@@ -139,6 +139,7 @@ mod dng {
     const STRIP_BYTES: u16 = 279;
     const PLANAR: u16 = 284;
     const TILE_WIDTH: u16 = 322;
+    const SAMPLE_FORMAT: u16 = 339;
     const LINEAR_RAW: f32 = 34892.;
     /// Tags that would rescale or crop the samples: `LinearizationTable`,
     /// `BlackLevel`, `BlackLevelDeltaH`, `BlackLevelDeltaV`, `WhiteLevel`,
@@ -231,15 +232,21 @@ mod dng {
             .and_then(|e| tiff.numbers(e))
             .unwrap_or_default();
         let compression = number(&mut tiff, COMPRESSION).unwrap_or(1.);
+        // Unsigned integers, TIFF's default when the tag is absent; never floats.
+        let unsigned = ifd
+            .get(&SAMPLE_FORMAT)
+            .map(|e| tiff.numbers(e).is_some_and(|v| v.iter().all(|f| *f == 1.)))
+            .unwrap_or(true);
         let planar = number(&mut tiff, PLANAR).unwrap_or(1.);
         if !matches!(channels, 1 | 3)
             || bits.len() != channels
             || bits.iter().any(|b| *b != 16.)
             || compression != 1.
             || planar != 1.
+            || !unsigned
         {
             bail!(
-                "{}'s raw image is {channels} sample(s) of {bits:?} bits, compression {compression}: only uncompressed, interleaved 16-bit grey or RGB is read",
+                "{}'s raw image is {channels} sample(s) of {bits:?} bits, compression {compression}: only uncompressed, interleaved 16-bit unsigned grey or RGB is read",
                 path.display()
             );
         }

@@ -624,7 +624,13 @@ fn a_silverfast_dng_reads_as_its_raw_samples() {
 fn a_rescaled_or_undeclared_dng_is_refused() {
     let samples = vec![500u16; 12];
     let marked = xmp(MARKED, "");
-    for extra in [[(50717u16, 4095u16)], [(50714, 64)], [(50829, 0)]] {
+    // White and black levels, a crop, and floating-point samples (SampleFormat 3).
+    for extra in [
+        [(50717u16, 4095u16)],
+        [(50714, 64)],
+        [(50829, 0)],
+        [(339, 3)],
+    ] {
         let (_dir, path) = dng(4, 3, 1, &samples, &marked, &extra, 1);
         assert!(
             crate::raster::scanner::read(&path, Cancel::NEVER).is_err(),
