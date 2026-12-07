@@ -81,10 +81,11 @@ class IrCrops:
         return self.cache[i]
 
     def sample(self, rng: np.random.Generator, crop: int):
-        """A crop and its labels, at least half of them not ignored; frames are tried in
-        turn until one gives such a crop."""
-        for _ in range(4 * len(self.frames)):
-            found = self.sample_frame(int(rng.integers(len(self.frames))), rng, crop)
+        """A crop and its labels, at least half of them not ignored: frames are tried in a
+        random order, each once, until one gives such a crop, so a viable frame is never
+        passed over."""
+        for index in rng.permutation(len(self.frames)):
+            found = self.sample_frame(int(index), rng, crop)
             if found is not None:
                 return found
         raise SystemExit(f"no {crop}-pixel crop with enough labelled pixels in any IR training frame")

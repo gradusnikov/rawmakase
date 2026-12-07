@@ -78,3 +78,12 @@ def test_labels_with_no_trusted_pixel_are_unusable(tmp_path):
         "refusal": None, "thresholds": {"strict": 0.6, "candidate": 0.85, "repair": 0.7}}}))
     meta = labels.make(can, ir, tmp_path / "out", labels.Policy(edge_band=30), [0.0, 0.0])
     assert not meta["usable"] and not (tmp_path / "out" / "labels.npy").exists()
+
+
+def test_an_unsuitable_frame_never_hides_a_viable_one(tmp_path):
+    cfg = ir_fixture(tmp_path, ["a", "b"])
+    np.save(tmp_path / "labels" / "a" / "labels.npy", np.full((64, 64), LABEL_IGNORE, np.uint8))
+    crops = train.IrCrops({**cfg, "crops": {"clean": 1}}, tmp_path)
+    for seed in range(200):
+        x, y = crops.sample(np.random.default_rng(seed), 32)
+        assert (y != LABEL_IGNORE).mean() >= 0.5
