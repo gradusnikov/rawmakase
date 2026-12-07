@@ -255,26 +255,39 @@ crop of a real scan. It refuses the pack when they differ by more than 10⁻⁴;
 Synthetic scores don't decide which model is better on real film: annotations do.
 `crops --partition validation` picks two 512-pixel regions per validation frame,
 before any model has seen them: one at random on the film and one difficult (fine
-detail, grain, very light or dark areas). For each region,
-`WORK/regions/validation/annotations/` holds:
+detail, grain, very light or dark areas). Frames added to the split later (a new film
+kind) get theirs with `crops --partition validation --extend`; regions already chosen,
+and their labels and reviews, are left as they are.
 
-- `<frame id>-random.review.png` and `-difficult.review.png`: a positive rendering
-  to look at;
-- the matching `.label.png`: a black 512 × 512 image to paint.
+Annotate in the browser:
 
-Paint, at the scan's own pixels (no resampling, no anti-aliasing: a hard brush),
-with these grey values:
+```sh
+film-dust-data annotate --work WORK --partition validation --reviewer NAME
+# then open http://127.0.0.1:8765/
+```
 
-| Value | Meaning |
-|---|---|
-| 0 | clean film (leave black) |
-| 1 | dust or hair |
-| 2 | ignore: scratches, things you can't decide, defects cut by the region's edge |
+Each region is framed in at least 1536 pixels of the scan around it, at its own
+pixels; `F` shows the whole frame and the minimap shows where you are. Only the framed
+box is labelled. Label values:
 
-Values 1 and 2 are nearly black, so paint on a copy with a visible colour and
-convert, or use an editor that shows indexed values. Paint every dust speck and hair
-you can see in the review image, the small ones too; leave real detail (stars,
-reflections, texture) as 0. Don't look at any model's predictions while painting.
+| Value | Meaning | In the page |
+|---|---|---|
+| 0 | clean film | (nothing) |
+| 1 | dust or hair | red |
+| 2 | ignore: scratches, things you can't decide, defects cut by the box's edge | yellow |
+
+Tools: a brush, a polygon, and grow, which outlines the dark mark you click (its
+tolerance on `,` `.` or Alt+wheel, a pixel of margin by default). `Enter` saves and
+marks the region reviewed, `C` marks it all clean and moves on, `S` saves a draft.
+`I` switches positive and negative, `A` sets the levels from the box, `Z` undoes,
+holding `Space` hides the labels. The key list is in the page. Paint every dust speck
+and hair you can see, the small ones too; leave real detail (stars, reflections,
+catchlights, texture) clean. The page never shows a model's prediction.
+
+The queue starts with a starter set that takes the rolls in turn, so a first score
+(`film-dust-evaluate --partial`) is balanced across rolls. Every save is logged in
+`annotations/annotate.log`. A review is bound to the label, the region and the frame's
+prepared source; changing any of them asks for the review again.
 
 Annotate validation regions first: they choose the model, threshold and repair
 settings. Paint the test regions only once those are frozen, and score them once.

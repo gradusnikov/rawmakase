@@ -177,30 +177,50 @@ the autocorrelation 0.59–0.75, matched by 36 settings, all with Size at most 0
 
 ### Synthetic pairs
 
-`synth.py` documents the generator (version 1): a linear scene (developed RAW crops
+`synth.py` documents the generator (version 3): a linear scene (developed RAW crops
 or procedural), a logistic characteristic curve to a negative's transmission, the
 renderer's grain added once in its sRGB-curve encoding through the native helper and
-shared by both branches, dust, hairs and optional exemplar masks attenuating the
-damaged branch only, one blur and one shared noise draw for both, 16-bit
-quantization, and labels from the blurred coverage and the paired change against
-local noise (weak changes ignored). Up to 12 dust specks and 4 hairs a sample; one
-defect size factor per sample (`--defect-scale`, 1 at 3600 dpi, 0.3–0.45 for camera
-scans). Grain-only and zero-defect samples are included and checked to hold no defect
-label. Each random stream is seeded by the seed, the sample's index and the partition.
-Sources take their partition from `sources.json`; exemplar masks are assigned by
-hash before any augmentation. The Newson stochastic grain backend is not
-implemented.
+shared by both branches, defects attenuating the damaged branch only, one blur and one
+shared noise draw for both, 16-bit quantization, and labels from the blurred coverage
+and the paired change against local noise (weak changes ignored). Each sample is drawn
+on a canvas wider than the crop, so defects centred outside it still reach in.
+
+Defects come from a physical model (`defects.py`): counts per mm² of the dust and hair
+families drawn from the annotation densities of the FILM-AA training scans, sizes in
+mm, a sharp or (a quarter of them) soft defocus, and a share of shapes taken from
+FILM-AA exemplars instead of procedural blobs and strands (`--exemplars`,
+`--exemplar-share`). The exemplar library (`exemplars.py`, extractor 3) cuts each
+annotated FILM-AA artifact from its scan as a soft attenuation mask, refusing
+scratches, artifacts at a scan's edge or overlapping another annotation, and keeps
+the masks' digests; scans are partitioned by scan (train, validation, test), and the
+data stays local (its licence for training is the owner's call). One defect size
+factor per sample (`--defect-scale`, 1 at 3600 dpi, 0.3–0.45 for camera scans).
+
+A separate population of broad soft defects (large, strongly defocused blobs and
+fibres, `--broad-density` per mm²) is off by default; its size and blur are drawn
+together so most keep a dark core, and density 0 makes a control set that pairs pixel
+for pixel with a set that has them. Settings are validated before anything is written;
+`config.json` records the resolved defect model and `samples.jsonl` each sample's file
+digest, which training verifies. Grain-only and zero-defect samples are included.
+Each random stream is seeded by the seed, the sample's index and the partition.
 
 ### Training and selection
 
 `film-dust-train` records its config, seeds, replay mix, crop sampling, budget,
-early-stopping rule and selection criterion in `run.json` before training. Loss is
-masked BCE + Dice. Crops come from a data loader whose worker processes each draw
-from a generator seeded by the run's seed and the worker's index. Fine-tuning from a synthetic checkpoint evaluates it first on the
-fixed synthetic validation set; a checkpoint whose defect recall falls more than the
-configured tolerance below it, or whose false positives on grain-only samples exceed
-the configured limit, is never selected, and when none qualifies the summary says to
-keep the initial model.
+early-stopping rule, selection criterion, guard and the identity of every training
+and validation set (with each sample file verified) in `run.json` before training.
+Loss is masked BCE + Dice. Crops come from a data loader whose worker processes each
+draw from a generator seeded by the run's seed and the worker's index.
+
+Each validation set is scored on its own as well as pooled. The checkpoint is chosen
+by the `primary` sets only (`select: "macro"`: the mean dice of the primary sets that
+hold defects, each counted once); stress sets are reported, never selected on. A
+fine-tune is compared with its initial model by a guard that must be stated (`null`
+opts out explicitly): pooled recall and grain false positives, and per set recall and
+precision drops and a grain false-positive factor. A checkpoint failing any bound is
+never selected, its failures are recorded, and when none qualifies the summary says
+to keep the initial model. Every validated checkpoint is kept for a choice on real
+regions.
 
 ### Evaluation
 
@@ -214,6 +234,15 @@ and recall, recall by size, per stratum and per group, with group-resampled
 intervals when there are three or more groups. Too few defects or too little clean
 area is reported as inconclusive. `--baseline` scores a difference-of-Gaussians
 detector on the same regions.
+
+Regions are annotated in `film-dust-data annotate`, a page on 127.0.0.1 that shows
+each region framed in at least 1536 pixels of native context and the whole frame,
+never a model's prediction. Its queue alternates rolls, so the first regions are a
+roll-balanced starter set that can be scored early (`--partial`). A review is bound to
+the label's digest, the region and the frame's prepared source; it reads `changed`
+after any of them changes and `unbound` when the source stamp is missing. Frames added
+to a split later (the camera-digitized rolls) get regions by the same rule with
+`crops --extend`, leaving earlier regions and reviews as they are.
 
 ## Provenance of prepared data
 
@@ -245,12 +274,35 @@ tensor made from other bytes silently corrupts training or evaluation:
   scanner-scale model; camera scans are now their own domain with their own grain
   calibration and smaller synthetic defects.
 
+## Lessons from rounds 4 and 5
+
+- Real shapes matter: trained with 70% FILM-AA exemplar shapes, a model found held-out
+  real dust and hair clearly better than one trained on procedural shapes only (dice
+  0.64 against 0.56 at scanner scale, 0.67 against 0.63 at camera scale), at the same
+  budget.
+- Camera scans show large, dark, soft blobs and rods the models missed. Training on
+  the broad soft population found them in synthetic data (dice 0.24 → 0.87 on a stress
+  set) and some on a real frame, but repaired twice as much clean film, including an
+  oil lamp's glowing chimney: on a negative a dense highlight looks locally like opaque
+  out-of-focus dust. A higher threshold doesn't help (the errors are confident).
+  Without infrared, large soft blobs are therefore suggestions to confirm, not
+  automatic repairs, and a repair of one must cover its whole halo. Broad training is
+  paused until real validation can judge it.
+- A selection score pooled over all validation pixels let a crowded stress set choose
+  the checkpoint; hence per-set scoring, primary sets and per-set guards.
+- Pixel error against a clean twin charges a faithful refill (other grain) as much as
+  an unrepaired faint tail; the repair benchmark reports core and tail errors and a
+  low-frequency error apart.
+
 ## Not done yet
 
-- Annotation of the validation regions, and with it any model choice, threshold or
-  benchmark on real film; the test regions stay unscored until those are frozen.
-- Repair-quality measurement (error inside the defect and the repair band, grain
-  statistics), and the native classical baseline (the DoG baseline is Python).
+- Annotation of the validation regions (in progress), and with it any model choice,
+  threshold or benchmark on real film; the test regions stay unscored until those are
+  frozen.
+- Dust masks from RGB+IR scans (heal, then the visible attenuation 1 − original /
+  healed) as a library of real dust at the scanner's optics: piloted, to be calibrated
+  (registration, sham repairs on clean film, injected known dust) before any use.
+- The native classical baseline (the DoG baseline is Python).
 - The service, saved confidence asset, Develop action and pack installation in the
-  app (plan step 6), and a clean-machine no-Python installation test.
+  app (plan step 6, deferred), and a clean-machine no-Python installation test.
 - The Newson grain backend and the FILM-R external check.
