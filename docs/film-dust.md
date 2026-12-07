@@ -12,14 +12,18 @@ labelling, synthesis, training, export and evaluation tools exist. Nothing is in
 app yet. Traditional silver B&W effectiveness stays **unverified** until the
 validation and test regions of the B&W rolls are annotated and scored.
 
+How to run everything, annotate and read the outputs: the
+[user guide](../tools/film-dust/README.md). This page is the design: the contract,
+the data, the rules each stage follows and what has been measured.
+
 ## Data at hand
 
 | Collection | Frames | Groups | Use |
 |---|---|---|---|
-| Kodak Gold 200, SilverFast HDRi TIFF with infrared | 46 (one folder, still growing) | 1 | IR supervision (training only); no independent colour proxy evaluation |
+| Kodak Gold 200, SilverFast HDRi TIFF with infrared | 110 (one folder) | 1 | IR supervision (training only); no independent colour proxy evaluation |
 | Ilford HP5 Plus (traditional silver B&W), SilverFast 16-bit LinearRaw DNG, no infrared | 351 | 10 rolls (one folder each) | 6 rolls training (grain calibration), 2 validation, 2 test: real target-domain evaluation once annotated |
-| Canon digital colour photographs (CR2) | developed per shoot | shoots on C: and E: | clean scene sources for synthesis, each shoot in one partition. `Pictures\Hasselblad` is **not** a source: it holds camera scans of negatives, which were first used by mistake and removed |
-| Negatives digitized with a camera (CR2: `Hasselblad` on C: and E:, `2025-09-02 Plan Filmowy`) | about 355 | 12 folders | their own film kind `camera-bw`, read through the experimental `--camera` path |
+| Canon digital colour photographs (CR2) | 566 developed | 14 shoots | clean scene sources for synthesis, each shoot in one partition (training 9, validation 3, test 2). `Pictures\Hasselblad` is **not** a source: it holds camera scans of negatives, which were first used by mistake and removed |
+| Negatives digitized with a camera (CR2: the `Hasselblad` folders and `2025-09-02 Plan Filmowy`) | 246 | 12 rolls | their own film kind `camera-bw`, read through the experimental `--camera` path: 7 rolls training, 3 validation, 2 test |
 
 ### Camera-digitized negatives (experimental)
 
@@ -112,41 +116,25 @@ On `Image 001` (Kodak Gold 200, 5184 × 3588, 3600 dpi):
 
 ## Workflow
 
-```sh
-cargo build --release -p film-dust
-export RAWMAKASE_ORT_LIB=/path/to/libonnxruntime.so      # the pinned 1.23.2
-cd tools/film-dust/python && pip install -e '.[train,test]'
-film-dust-data inventory SCANS --out WORK/inventory.json
-film-dust-data prepare --inventory WORK/inventory.json --work WORK
-film-dust-data split --inventory WORK/inventory.json --out WORK/split.json --groups groups.json
-film-dust-data label --work WORK --sheets          # then fill WORK/review/*/review.json
-film-dust-data crops --work WORK --partition validation
-film-dust-data crops --work WORK --partition test  # hidden until the final pass
-film-dust-data synthesize --out WORK/synth/train --partition train --count 20000
-film-dust-train --config train.json
-film-dust-export WORK/runs/syn/best.pt --out PACK --runtime "$RAWMAKASE_ORT_LIB"
-film-dust predict SCAN.tif --model PACK --out PRED/ID
-film-dust-evaluate --regions WORK/regions/validation/regions.json \
-  --annotations WORK/regions/validation/annotations --split WORK/split.json --predictions PRED --out report.json
-film-dust heal SCAN.tif --mask PRED/ID/confidence.tif --film-region film.json --out HEALED
-```
-
-Originals are only read. Everything is written under the work folder, which, like
-trained weights and private scans, stays out of the repository.
+Inventory → split → prepare → clean sources → grain calibration → synthesis →
+infrared labels → training → export with native parity → prediction → evaluation on
+annotated regions → healing. The [user guide](../tools/film-dust/README.md) gives
+every command. Originals are only read. Everything is written under a work folder,
+which, like trained weights and private scans, stays out of the repository.
 
 ### Splits
 
 A frame's id is its path under the collection's folder without the extension, so
-equal file names in two roll folders stay two frames. Frames are grouped by
-acquisition session (scan date and film) unless
-`groups.json` (frame id → roll or scene) says otherwise, and suspected rescans
-(preview hashes within 12 of 256 bits) are merged into one group. Groups go to test,
-then validation, toward 15% of frames each, the rest to training, seeded and recorded
-with reasons. A split is made once; `--force` keeps the old one beside it. With fewer
-than three groups, or no validation or test group, the split is marked
-**exploratory**: results on it are not an independent generalization claim. A
-collection scanned in one session with one film is one group until `groups.json`
-names its rolls.
+equal file names in two roll folders stay two frames, and its roll is the top-level
+folder it lies in (a camera scan's roll is named when it is added). Frames are
+grouped by roll, else by acquisition session (scan date and film), unless
+`groups.json` (frame id → group) says otherwise; byte-identical files and suspected
+rescans (preview hashes within 12 of 256 bits) are merged into one group. Each film
+kind is split on its own: groups go to test, then validation, toward 15% of that
+kind's frames each, the rest to training, seeded and recorded with reasons. A split is
+made once; `--force` keeps the old one beside it. A kind with fewer than three groups,
+or no validation or test group, is marked **exploratory**: results on it are not an
+independent generalization claim.
 
 ### IR labels (policy version 1)
 
@@ -171,19 +159,21 @@ reviewer should classify. Only training frames are labelled from infrared.
 
 ### Clean sources and grain calibration
 
-`film-dust-data develop-sources --assign FOLDER=PARTITION ...` develops camera RAWs
-natively (`film-dust develop-source`: half size, each pixel a 2 × 2 mosaic block, white
-balance divided out) into linear sources named `<shoot>__<frame>`, assigns each shoot
-to one partition explicitly (recorded in `sources.json`), and keeps a frame copied
-into another shoot's folder with its first. The generator avoids crops touching
-clipped pixels and replaces isolated hot pixels.
+`film-dust-data develop-sources --assign FOLDER=PARTITION ...` develops digital camera
+RAWs natively (`film-dust develop-source`: half size, each pixel a 2 × 2 mosaic block,
+white balance divided out) into linear sources named `<shoot>__<frame>`, assigns each
+shoot to one partition explicitly (recorded with each source's content digest in
+`sources.json`), and keeps a frame copied into another shoot's folder (the same bytes)
+with its first. Sources must be photographs of scenes, never scans of film. The
+generator avoids crops touching clipped pixels and replaces isolated hot pixels.
 
-`film-dust-data grain-calibrate` measures flat 64-pixel blocks of training-partition
-frames of one film kind (residual deviation in log transmission and its lag-1
-autocorrelation) and picks the generator's grain Amount and Size ranges whose
-statistics cover the measured 5th–95th percentiles with a 25% margin. On one HP5 Plus
-frame the residual deviation was 0.047–0.094 and the autocorrelation 0.58–0.67, which
-the renderer's grain reaches around Amount 0.3–0.6, Size 0.2.
+`film-dust-data grain-calibrate` measures flat 64-pixel blocks of up to 40
+training-partition frames of one film kind (residual deviation in log transmission and
+its lag-1 autocorrelation) and keeps the renderer's grain settings, on a grid of
+Amount and Size, whose statistics fall in the measured 5th–95th percentiles (deviation
+±25%, autocorrelation ±0.08); synthesis samples among those points. In the first
+calibration on the HP5 Plus training rolls the residual deviation was 0.025–0.087 and
+the autocorrelation 0.59–0.75, matched by 36 settings, all with Size at most 0.4.
 
 ### Synthetic pairs
 
@@ -193,16 +183,20 @@ renderer's grain added once in its sRGB-curve encoding through the native helper
 shared by both branches, dust, hairs and optional exemplar masks attenuating the
 damaged branch only, one blur and one shared noise draw for both, 16-bit
 quantization, and labels from the blurred coverage and the paired change against
-local noise (weak changes ignored). Grain-only and zero-defect samples are included
-and checked to hold no defect label. Sources and exemplars are assigned to
-partitions by hash before any augmentation. The Newson stochastic grain backend is
-not implemented.
+local noise (weak changes ignored). Up to 12 dust specks and 4 hairs a sample; one
+defect size factor per sample (`--defect-scale`, 1 at 3600 dpi, 0.3–0.45 for camera
+scans). Grain-only and zero-defect samples are included and checked to hold no defect
+label. Each random stream is seeded by the seed, the sample's index and the partition.
+Sources take their partition from `sources.json`; exemplar masks are assigned by
+hash before any augmentation. The Newson stochastic grain backend is not
+implemented.
 
 ### Training and selection
 
 `film-dust-train` records its config, seeds, replay mix, crop sampling, budget,
 early-stopping rule and selection criterion in `run.json` before training. Loss is
-masked BCE + Dice. Fine-tuning from a synthetic checkpoint evaluates it first on the
+masked BCE + Dice. Crops come from a data loader whose worker processes each draw
+from a generator seeded by the run's seed and the worker's index. Fine-tuning from a synthetic checkpoint evaluates it first on the
 fixed synthetic validation set; a checkpoint whose defect recall falls more than the
 configured tolerance below it, or whose false positives on grain-only samples exceed
 the configured limit, is never selected, and when none qualifies the summary says to
@@ -253,10 +247,10 @@ tensor made from other bytes silently corrupts training or evaluation:
 
 ## Not done yet
 
-- Any trained model, annotation, threshold choice or benchmark (validation or test).
+- Annotation of the validation regions, and with it any model choice, threshold or
+  benchmark on real film; the test regions stay unscored until those are frozen.
 - Repair-quality measurement (error inside the defect and the repair band, grain
   statistics), and the native classical baseline (the DoG baseline is Python).
 - The service, saved confidence asset, Develop action and pack installation in the
   app (plan step 6), and a clean-machine no-Python installation test.
-- The Newson grain backend, FILM-R external check and any traditional silver B&W
-  scans.
+- The Newson grain backend and the FILM-R external check.
