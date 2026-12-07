@@ -12,8 +12,8 @@ def cfg(**kw):
 @needs_native
 def test_generation_is_deterministic_and_grain_is_shared():
     c = cfg(zero_defect_share=0.0, zero_grain_share=0.0)
-    a = synth.generate(4, 11, c, [], [])
-    b = synth.generate(4, 11, c, [], [])
+    a = synth.generate(4, 11, c, [], [], "train")
+    b = synth.generate(4, 11, c, [], [], "train")
     for k in ("clean", "damaged", "coverage", "label"):
         assert np.array_equal(a[k], b[k])
     assert a["meta"]["grain"]["amount"] > 0
@@ -28,7 +28,7 @@ def test_generation_is_deterministic_and_grain_is_shared():
 def test_grain_only_samples_have_no_defects():
     c = cfg(zero_defect_share=1.0, zero_grain_share=0.0)
     for i in range(4):
-        s = synth.generate(i, 2, c, [], [])
+        s = synth.generate(i, 2, c, [], [], "train")
         assert not s["meta"]["defects"]
         assert not (s["label"] == LABEL_DEFECT).any()
         assert not (s["label"] == LABEL_IGNORE).any()
@@ -40,3 +40,12 @@ def test_partitions_are_stable_and_disjoint():
     parts = [synth.partition_of(n) for n in names]
     assert parts == [synth.partition_of(n) for n in names]
     assert {"train", "validation", "test"} == set(parts)
+
+
+@needs_native
+def test_the_same_seed_gives_different_samples_in_each_partition():
+    c = cfg(zero_defect_share=0.0)
+    samples = [synth.generate(0, 0, c, [], [], p) for p in ("train", "validation", "test")]
+    for i in range(3):
+        for j in range(i + 1, 3):
+            assert not np.array_equal(samples[i]["damaged"], samples[j]["damaged"])

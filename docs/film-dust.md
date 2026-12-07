@@ -69,7 +69,8 @@ On `Image 001` (Kodak Gold 200, 5184 × 3588, 3600 dpi):
 
 - **Registration.** The infrared lies about 1.7 to 2.8 pixels **below** the visible
   image (correlation 0.92 to 0.97 around confident defects, in three windows across
-  the frame). Infrared Dust Removal assumes no offset and dilates by two steps, which
+  the frame; offsets are searched to ±6 pixels and a best match on the search's edge
+  counts as unmeasured). Infrared Dust Removal assumes no offset and dilates by two steps, which
   doesn't cover all of that; IR labels here are shifted by each frame's measured
   offset (`registration.json`), and a frame whose offset can't be measured, or exceeds
   4 pixels, gets no IR labels.
@@ -81,7 +82,10 @@ On `Image 001` (Kodak Gold 200, 5184 × 3588, 3600 dpi):
 - **Native inference.** `film-dust predict` on the whole frame, CPU, default
   threads: 9.1 s of inference, 12.9 s in all, 443 MB peak resident memory.
 - **Native repair.** `film-dust heal` with Infrared Dust Removal's mask and a
-  rectangular film region changed exactly the 1003 masked pixels.
+  rectangular film region changed exactly the 1003 masked pixels. The mask is
+  clipped to the film region; a region with any pixel beside it outside the film is
+  left as scanned and reported (`at_film_edge`), since the membrane would meet the
+  holder's values.
 
 ## Workflow
 
@@ -109,7 +113,9 @@ trained weights and private scans, stays out of the repository.
 
 ### Splits
 
-Frames are grouped by acquisition session (scan date and film) unless
+A frame's id is its path under the collection's folder without the extension, so
+equal file names in two roll folders stay two frames. Frames are grouped by
+acquisition session (scan date and film) unless
 `groups.json` (frame id → roll or scene) says otherwise, and suspected rescans
 (preview hashes within 12 of 256 bits) are merged into one group. Groups go to test,
 then validation, toward 15% of frames each, the rest to training, seeded and recorded

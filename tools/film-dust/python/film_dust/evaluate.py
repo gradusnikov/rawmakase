@@ -73,7 +73,7 @@ def score_region(annotation: np.ndarray, confidence: np.ndarray, threshold: floa
     gt = [lab_g == i for i in range(1, ng + 1)]
     pr = [lab_p == j for j in range(1, np_ + 1)]
     gt_keep = [i for i, g in enumerate(gt) if not (g & excluded).any()]
-    pr_keep = [j for j, p in enumerate(pr) if not excluded[p].all() and not (p & border).any()]
+    pr_keep = [j for j, p in enumerate(pr) if not (p & excluded).any()]
     pairs = match([gt[i] for i in gt_keep], [pr[j] for j in pr_keep], annotation.shape, tolerance)
     matched_gt = {gt_keep[a] for a, _ in pairs}
     matched_pr = {pr_keep[b] for _, b in pairs}

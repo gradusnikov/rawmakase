@@ -127,14 +127,27 @@ def quick_digest(path: Path) -> str:
     return h.hexdigest()
 
 
+def frame_id(root: Path, path: Path) -> str:
+    """A frame's identity: its path under the collection's root without the extension,
+    so `roll-a/Image 001.tif` and `roll-b/Image 001.tif` stay two frames."""
+    return path.relative_to(root).with_suffix("").as_posix()
+
+
 def inventory(root: Path, duplicate_bits: int = 12, use_native: bool = True) -> dict:
     files = sorted(p for p in root.rglob("*") if p.suffix.lower() in (".tif", ".tiff") and p.is_file())
+    ids: dict[str, Path] = {}
+    for path in files:
+        fid = frame_id(root, path)
+        if fid in ids:
+            raise SystemExit(f"{ids[fid]} and {path} would both be frame {fid!r}; rename one")
+        ids[fid] = path
     entries = []
     verdicts = {}
     if use_native and files:
         verdicts = {Path(v["path"]): v for v in native.inspect(files)}
     for path in files:
-        entry = {"path": str(path), "id": path.stem, "bytes": path.stat().st_size, "digest": quick_digest(path)}
+        entry = {"path": str(path), "id": frame_id(root, path), "bytes": path.stat().st_size,
+                 "digest": quick_digest(path)}
         try:
             entry["header"] = header(path)
         except Exception as e:  # a damaged file is recorded, not fatal

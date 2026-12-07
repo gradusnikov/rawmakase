@@ -83,6 +83,8 @@ def write_templates(regions: list[dict], intensity: np.ndarray, out: Path) -> No
     p99 = float(np.percentile(np.asarray(intensity[::7, ::7]), 99.5))
     for r in regions:
         s = r["size"]
+        # A frame under a roll's folder has an id with a slash.
+        (out / r["id"]).parent.mkdir(parents=True, exist_ok=True)
         crop = np.clip(np.asarray(intensity[r["y"]:r["y"] + s, r["x"]:r["x"] + s]) / max(p99, 1e-6), 0, 1)
         Image.fromarray(((1 - crop ** (1 / 2.2)) * 255).astype(np.uint8)).save(out / f"{r['id']}.review.png")
         label = out / f"{r['id']}.label.png"

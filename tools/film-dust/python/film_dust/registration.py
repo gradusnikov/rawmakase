@@ -14,7 +14,9 @@ from PIL import Image
 from scipy import ndimage
 
 WINDOW = 512
-SEARCH = 4
+# Offsets searched, in pixels: wider than the 4 pixels labels accept, so a larger offset
+# is measured as such rather than stopping at the edge of the search.
+SEARCH = 6
 
 
 def attenuation(values: np.ndarray, size: int = 31) -> np.ndarray:
@@ -23,9 +25,10 @@ def attenuation(values: np.ndarray, size: int = 31) -> np.ndarray:
     return 1.0 - values / np.maximum(level, 1e-6)
 
 
-def best_shift(a: np.ndarray, b: np.ndarray, weight: np.ndarray) -> tuple[float, float, float]:
+def best_shift(a: np.ndarray, b: np.ndarray, weight: np.ndarray) -> tuple[float, float, float] | None:
     """The (dy, dx) shift of `b` that best matches `a` within +-SEARCH, sub-pixel by a
-    parabola through the peak, and the peak's normalized correlation."""
+    parabola through the peak, and the peak's normalized correlation; `None` when the
+    best match lies on the search's edge."""
     scores = np.full((2 * SEARCH + 1, 2 * SEARCH + 1), -np.inf)
     for dy in range(-SEARCH, SEARCH + 1):
         for dx in range(-SEARCH, SEARCH + 1):
@@ -34,13 +37,16 @@ def best_shift(a: np.ndarray, b: np.ndarray, weight: np.ndarray) -> tuple[float,
             den = np.sqrt((weight * a * a).sum() * (weight * s * s).sum()) + 1e-12
             scores[dy + SEARCH, dx + SEARCH] = num / den
     iy, ix = np.unravel_index(np.argmax(scores), scores.shape)
+    if iy in (0, 2 * SEARCH) or ix in (0, 2 * SEARCH):
+        # The best match is at the search's edge: the true offset may be larger.
+        return None
 
     def refine(c, m, p):
         d = m - 2 * c + p
         return 0.0 if d >= 0 else 0.5 * (m - p) / d
 
-    fy = refine(scores[iy, ix], scores[iy - 1, ix], scores[iy + 1, ix]) if 0 < iy < 2 * SEARCH else 0.0
-    fx = refine(scores[iy, ix], scores[iy, ix - 1], scores[iy, ix + 1]) if 0 < ix < 2 * SEARCH else 0.0
+    fy = refine(scores[iy, ix], scores[iy - 1, ix], scores[iy + 1, ix])
+    fx = refine(scores[iy, ix], scores[iy, ix - 1], scores[iy, ix + 1])
     # The shift moves `b` (the infrared) onto `a` (the visible): the infrared's content
     # lies at (-dy, -dx) from the visible's, so dy < 0 means the infrared lies lower.
     return iy - SEARCH + fy, ix - SEARCH + fx, float(scores[iy, ix])
@@ -76,8 +82,12 @@ def check(canonical_dir: Path, ir_dir: Path, out: Path, grid: int = 3) -> dict:
                 vis = attenuation(np.asarray(intensity[sl], np.float64))
                 ir = 1.0 - np.asarray(score[sl], np.float64)
                 near = ndimage.binary_dilation(defects, iterations=6).astype(np.float64)
-                dy, dx, corr = best_shift(vis, ir, near)
-                entry.update({"dy": round(dy, 3), "dx": round(dx, 3), "correlation": round(corr, 3)})
+                found = best_shift(vis, ir, near)
+                if found is None:
+                    entry["unmeasured"] = f"best match at the search limit of {SEARCH} px"
+                else:
+                    dy, dx, corr = found
+                    entry.update({"dy": round(dy, 3), "dx": round(dx, 3), "correlation": round(corr, 3)})
                 save_overlay(np.asarray(intensity[sl]), np.asarray(score[sl]), out / f"window_{gy}{gx}.png")
             windows.append(entry)
     measured = [e for e in windows if "dx" in e and e["correlation"] > 0.3]

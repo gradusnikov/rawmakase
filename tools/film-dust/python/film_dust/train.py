@@ -57,20 +57,21 @@ class IrCrops:
     def __init__(self, cfg: dict, base: Path):
         split = json.loads((base / cfg["split"]).read_text())
         self.frames = []
+        excluded = set(cfg.get("exclude", []))
+        for fid in excluded:
+            if split["frames"].get(fid) != "train":
+                raise SystemExit(f"{fid} is not a training frame")
         for fid, part in sorted(split["frames"].items()):
-            if part != "train":
+            if part != "train" or fid in excluded:
                 continue
             lab = base / cfg["labels"] / fid
             meta = json.loads((lab / "meta.json").read_text()) if (lab / "meta.json").exists() else {}
             if not meta.get("usable"):
                 continue
             self.frames.append((fid, base / cfg["canonical"] / fid / "intensity.npy", lab / "labels.npy"))
-        for fid in cfg.get("exclude", []):
-            if split["frames"].get(fid) not in (None, "train"):
-                raise SystemExit(f"{fid} is not a training frame")
         if not self.frames:
             raise SystemExit("no usable IR-labelled training frames")
-        self.mix = cfg.get("crops", {"positive": 0.5, "clean": 0.25, "hard": 0.25})
+        self.mix = cfg.get("crops") or {"positive": 0.5, "clean": 0.25, "hard": 0.25}
         self.cache = {}
 
     def load(self, i):
@@ -80,7 +81,19 @@ class IrCrops:
         return self.cache[i]
 
     def sample(self, rng: np.random.Generator, crop: int):
-        x, y = self.load(int(rng.integers(len(self.frames))))
+        """A crop and its labels, at least half of them not ignored; frames are tried in
+        turn until one gives such a crop."""
+        for _ in range(4 * len(self.frames)):
+            found = self.sample_frame(int(rng.integers(len(self.frames))), rng, crop)
+            if found is not None:
+                return found
+        raise SystemExit(f"no {crop}-pixel crop with enough labelled pixels in any IR training frame")
+
+    def sample_frame(self, index: int, rng: np.random.Generator, crop: int):
+        x, y = self.load(index)
+        if min(x.shape) < crop:
+            return None
+        fallback = None
         h, w = x.shape
         kind = rng.choice(list(self.mix), p=np.array(list(self.mix.values())) / sum(self.mix.values()))
         for _ in range(50):
@@ -101,9 +114,10 @@ class IrCrops:
             if kind == "hard":
                 g = np.abs(np.diff(xc, axis=0)).mean() + np.abs(np.diff(xc, axis=1)).mean()
                 if g < np.float32(0.01) and rng.random() < 0.8:
+                    fallback = (xc, yc)  # a valid pair, just not hard: kept together
                     continue
             return xc, yc
-        return xc, yc
+        return fallback
 
 
 def augment(x, y, rng, exposure):
@@ -187,7 +201,8 @@ def train(config_path: Path) -> dict:
         sources["synthetic"] = Synthetic([base / d for d in data["synthetic"]])
     if mix.get("ir", 0):
         ir_cfg = dict(data["ir"])
-        ir_cfg["crops"] = data.get("ir_crops", ir_cfg.get("crops"))
+        if data.get("ir_crops"):
+            ir_cfg["crops"] = data["ir_crops"]
         sources["ir"] = IrCrops(ir_cfg, base)
     names = list(sources)
     weights = np.array([mix[n] for n in names], float)

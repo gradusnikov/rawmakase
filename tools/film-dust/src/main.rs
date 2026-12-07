@@ -600,6 +600,16 @@ fn heal(
         "seconds": started.elapsed().as_secs_f32(),
     });
     write_json(&out.join("heal.json"), &info)?;
+    if let offline::Healed::Done {
+        at_film_edge: regions @ 1..,
+        at_film_edge_pixels,
+        ..
+    } = healed
+    {
+        eprintln!(
+            "film-dust: {regions} region(s), {at_film_edge_pixels} pixels, touch the film region's edge and were left as scanned"
+        );
+    }
     if let offline::Healed::Refused { coverage } = healed {
         eprintln!(
             "film-dust: nothing healed: the mask covers {:.2}% of the film, more than {:.2}%",

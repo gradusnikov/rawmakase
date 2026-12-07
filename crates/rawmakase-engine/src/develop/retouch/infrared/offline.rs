@@ -101,7 +101,7 @@ pub fn dilate(mask: &[bool], width: usize, height: usize, steps: u32) -> Vec<boo
 /// What [`heal`] did.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Healed {
-    /// Every region of the mask was healed.
+    /// Every region of the mask that lies inside the film was healed.
     Done {
         regions: usize,
         /// Regions that took a donor's texture, and those the membrane alone filled.
@@ -111,6 +111,10 @@ pub enum Healed {
         /// film was in reach.
         pixels: usize,
         unhealed: usize,
+        /// Regions, and their pixels, left as they were because they touch the
+        /// film region's edge: the membrane would meet the pixels outside it.
+        at_film_edge: usize,
+        at_film_edge_pixels: usize,
     },
     /// Nothing was healed: the mask, clipped to the film, covered this share of
     /// the film, more than `max_coverage` allows.
@@ -175,7 +179,11 @@ pub fn heal(
     if coverage > max_coverage {
         return Ok(Healed::Refused { coverage });
     }
-    let regions = mask::components(&clipped, width, height);
+    // A region is healed only when every pixel beside it is film: the membrane meets
+    // the region's surroundings, which must not be the holder or another frame.
+    let (regions, edge): (Vec<_>, Vec<_>) = mask::components(&clipped, width, height)
+        .into_iter()
+        .partition(|r| surrounded_by_film(r, film, width, height));
     let counts = repair::heal(
         pixels,
         width,
@@ -191,6 +199,25 @@ pub fn heal(
         diffused: counts.diffused,
         pixels: covered,
         unhealed: counts.unhealed,
+        at_film_edge: edge.len(),
+        at_film_edge_pixels: edge.iter().map(|r| r.pixels.len()).sum(),
+    })
+}
+
+/// Whether every 4-neighbour of `region` within the image is film. The image's own
+/// edge counts as film's: the healing mirrors the image there.
+fn surrounded_by_film(
+    region: &mask::Component,
+    film: &[bool],
+    width: usize,
+    height: usize,
+) -> bool {
+    region.pixels.iter().all(|&i| {
+        let (x, y) = (i % width, i / width);
+        (x == 0 || film[i - 1])
+            && (x + 1 == width || film[i + 1])
+            && (y == 0 || film[i - width])
+            && (y + 1 == height || film[i + width])
     })
 }
 
@@ -301,6 +328,37 @@ mod tests {
         }
         let centre = pixels[75 * W + 95][0];
         assert!((centre - 0.5).abs() < 0.05, "{centre}");
+    }
+
+    /// A defect on the film region's edge, beside the holder, is left as it is and
+    /// reported, never filled with the holder's values.
+    #[test]
+    fn a_region_on_the_film_edge_is_left_and_reported() {
+        let mut pixels = grey_image(0.5);
+        let film: Vec<bool> = (0..W * H).map(|i| i % W >= 20).collect();
+        for p in pixels.iter_mut().enumerate().filter(|(i, _)| i % W < 20) {
+            *p.1 = [0.; 3];
+        }
+        let mut mask = vec![false; W * H];
+        for y in 50..53 {
+            for x in 20..23 {
+                mask[y * W + x] = true;
+                pixels[y * W + x] = [0.05; 3];
+            }
+        }
+        let before = pixels.clone();
+        let healed = heal(&mut pixels, W, H, &mask, &film, 0.02, Cancel::NEVER).unwrap();
+        let Healed::Done {
+            regions,
+            at_film_edge,
+            at_film_edge_pixels,
+            ..
+        } = healed
+        else {
+            panic!("{healed:?}")
+        };
+        assert_eq!((regions, at_film_edge, at_film_edge_pixels), (0, 1, 9));
+        assert_eq!(pixels, before);
     }
 
     #[test]

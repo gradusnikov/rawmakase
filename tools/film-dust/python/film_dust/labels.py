@@ -150,6 +150,8 @@ def make(canonical_dir: Path, ir_dir: Path, out: Path, policy: Policy, shift: li
     labels[boundary] = LABEL_IGNORE
     labels[positive & valid] = LABEL_DEFECT
     labels[~valid] = LABEL_IGNORE
+    if not (labels != LABEL_IGNORE).any():
+        return unusable("no pixel of the frame is a trusted label")
     np.save(out / "labels.npy", labels)
     (out / "components.json").write_text(json.dumps(components, indent=1) + "\n")
     counts = {name: int((labels == v).sum()) for name, v in

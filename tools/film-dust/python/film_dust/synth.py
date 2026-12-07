@@ -66,8 +66,10 @@ class SynthConfig:
     extra: dict = field(default_factory=dict)
 
 
-def sample_rng(seed: int, index: int, stream: str) -> np.random.Generator:
-    digest = hashlib.sha256(f"{seed}/{index}/{stream}".encode()).digest()
+def sample_rng(seed: int, index: int, stream: str, partition: str) -> np.random.Generator:
+    """The generator of one stream of one sample. The partition is part of its identity, so
+    the same seed and index never give the same sample in two partitions."""
+    digest = hashlib.sha256(f"{partition}/{seed}/{index}/{stream}".encode()).digest()
     return np.random.default_rng(int.from_bytes(digest[:8], "little"))
 
 
@@ -246,22 +248,23 @@ def labels_from(clean: np.ndarray, damaged: np.ndarray, coverage: np.ndarray, cf
     return label
 
 
-def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemplars: list[Path]) -> dict:
-    scene_rng = sample_rng(seed, index, "scene")
+def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemplars: list[Path],
+             partition: str) -> dict:
+    scene_rng = sample_rng(seed, index, "scene", partition)
     if sources and scene_rng.random() < 0.8:
         src = sources[int(scene_rng.integers(len(sources)))]
         scene, source = load_source(src, scene_rng, cfg.size), src.name
     else:
         scene, source = procedural_scene(scene_rng, cfg.size), "procedural"
-    film_rng = sample_rng(seed, index, "film")
+    film_rng = sample_rng(seed, index, "film", partition)
     transmission, film = negative(scene, film_rng, cfg)
-    grain_rng = sample_rng(seed, index, "grain")
+    grain_rng = sample_rng(seed, index, "grain", partition)
     grained, grain = add_grain(transmission, grain_rng, cfg)
-    defect_rng = sample_rng(seed, index, "defects")
+    defect_rng = sample_rng(seed, index, "defects", partition)
     attenuation, shapes = defects(defect_rng, cfg, exemplars)
     clean_t = grained
     damaged_t = grained * (1 - attenuation)
-    scan_rng = sample_rng(seed, index, "scan")
+    scan_rng = sample_rng(seed, index, "scan", partition)
     sigma = uniform(scan_rng, cfg.blur_sigma)
     gain = float(np.exp(scan_rng.uniform(*np.log(cfg.noise_gain))))
     floor = float(np.exp(scan_rng.uniform(*np.log(cfg.noise_floor))))
@@ -272,7 +275,7 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
     label = labels_from(clean, damaged, coverage, cfg)
     meta = {"index": index, "seed": seed, "source": source, "film": film, "grain": grain, "defects": shapes,
             "scan": {"blur_sigma": sigma, "noise_gain": gain, "noise_floor": floor},
-            "generator_version": GENERATOR_VERSION, "grain_backend": "rawmakase"}
+            "generator_version": GENERATOR_VERSION, "grain_backend": "rawmakase", "partition": partition}
     return {"clean": clean, "damaged": damaged, "coverage": coverage, "label": label, "meta": meta}
 
 
@@ -296,7 +299,7 @@ def run(out: Path, count: int, seed: int, cfg: SynthConfig, partition: str,
     stats = {"defect_pixels": 0, "samples_with_defects": 0, "grain_only_with_defects": 0}
     with open(out / "samples.jsonl", "w") as log:
         for i in range(count):
-            s = generate(i, seed, cfg, sources, exemplars)
+            s = generate(i, seed, cfg, sources, exemplars, partition)
             if not s["meta"]["defects"] and (s["label"] == LABEL_DEFECT).any():
                 stats["grain_only_with_defects"] += 1
             np.savez_compressed(out / f"{i:06d}.npz", clean=s["clean"], damaged=s["damaged"],
