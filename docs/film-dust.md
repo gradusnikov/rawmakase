@@ -221,6 +221,36 @@ intervals when there are three or more groups. Too few defects or too little cle
 area is reported as inconclusive. `--baseline` scores a difference-of-Gaussians
 detector on the same regions.
 
+## Provenance of prepared data
+
+Every stage that reuses earlier output proves where it came from, because a reused
+tensor made from other bytes silently corrupts training or evaluation:
+
+- Native outputs are written to a partial file, synced and renamed, so an interrupted
+  run never leaves a truncated file under its final name.
+- `prepare` writes `prepared.json` (the file's inventory digest, camera mode and IR
+  thresholds) after a frame is prepared, marks a refresh in progress before redoing one,
+  and regenerates anything whose stamp doesn't match. Output without a stamp is never
+  adopted.
+- `develop-sources` records each source's content digest when it develops it; a source
+  not recorded as developed is developed again before it is used, and file names never
+  identify a frame (camera numbering wraps).
+- The inventory links byte-identical files as duplicates, so a split keeps copies in one
+  group.
+
+## Lessons from the first training round
+
+- The first synthetic set used `Pictures\Hasselblad` as clean sources; those are camera
+  scans of film negatives, so real grain and dust were labelled clean. Its models
+  (synthetic-only and fine-tuned) are superseded.
+- On the synthetic validation set the IR fine-tune scored higher than the synthetic-only
+  model (dice 0.894 against 0.872) yet found far fewer specks on held-out HP5 frames,
+  which looked like real dust: synthetic scores don't choose between models; the
+  annotated B&W validation regions do.
+- A camera-digitized large-format negative (about 50 px/mm) was mostly missed by the
+  scanner-scale model; camera scans are now their own domain with their own grain
+  calibration and smaller synthetic defects.
+
 ## Not done yet
 
 - Any trained model, annotation, threshold choice or benchmark (validation or test).
