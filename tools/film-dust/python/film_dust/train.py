@@ -335,7 +335,8 @@ def train(config_path: Path) -> dict:
             # Each validation set (a stratum: procedural, exemplar, grain-only, per domain) is
             # also reported on its own, so a pooled score can't hide a stratum's regression.
             if len(val_dirs) > 1:
-                metrics["strata"] = {str(d.relative_to(base)): evaluate_synthetic(model, [d], device) for d in val_dirs}
+                metrics["strata"] = {name: evaluate_synthetic(model, [d], device)
+                                     for name, d in zip(val.get("synthetic", []), val_dirs)}
             metrics.update({"step": step, "loss": loss.item()})
             passed = True
             if baseline is not None and guard.get("recall_drop") is not None:

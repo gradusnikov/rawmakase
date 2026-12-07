@@ -501,3 +501,38 @@ def test_grain_is_measured_where_repairs_wrote_and_not_for_refusals(tmp_path):
     m = repairbench.measure(clean, damaged, flat, support, requested)
     assert m["grain_ratio"] < 0.2
     assert "grain_ratio" not in repairbench.measure(clean, damaged, damaged, support, requested, refused=True)
+
+
+def test_a_rebuilt_library_refreshes_the_defect_model(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+
+    def write(width):
+        mask = np.ones((1, width), np.float32)
+        from film_dust import exemplars
+        np.savez(lib / "S.npz", S_1=mask)
+        (lib / "manifest.json").write_text(json.dumps({"scans": {"S": {"partition": "train", "size": [2000, 1400]}},
+                                                       "exemplars": [{"id": "S#1", "scan": "S", "class": "Long hair",
+                                                                      "partition": "train", "bbox": [0, 0, width, 1],
+                                                                      "mask_sha256": exemplars.mask_digest(mask)}]}))
+    write(12)
+    cfg = synth.SynthConfig(exemplar_library=str(lib), exemplar_share=0.7)
+    small = synth.defect_model(cfg).max_exemplar_px
+    write(1000)
+    assert synth.defect_model(cfg).max_exemplar_px > 900 > small
+
+
+def test_validation_sets_outside_the_config_folder_are_reported(tmp_path):
+    torch = __import__("pytest").importorskip("torch")
+    from film_dust import train
+    cfg = synth.SynthConfig(size=64, zero_defect_share=0.0, zero_grain_share=1.0)
+    data = tmp_path / "data"
+    for name, part in (("tr", "train"), ("va", "validation"), ("vb", "validation")):
+        synth.run(data / name, 2, 1, cfg, part, [], None)
+    (tmp_path / "configs").mkdir()
+    (tmp_path / "configs" / "run.json").write_text(json.dumps({
+        "seed": 0, "out": "runs/x", "model": {"base": 4, "depth": 2}, "workers": 0, "crop": 32, "batch": 2,
+        "steps": 2, "lr": 1e-3, "data": {"synthetic": [str(data / "tr")], "mix": {"synthetic": 1, "ir": 0}},
+        "validation": {"synthetic": [str(data / "va"), str(data / "vb")], "every": 2, "patience": None, "select": "dice"}}))
+    summary = train.train(tmp_path / "configs" / "run.json")
+    assert set(summary["history"][0]["strata"]) == {str(data / "va"), str(data / "vb")}

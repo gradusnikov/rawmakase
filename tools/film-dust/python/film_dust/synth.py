@@ -305,7 +305,11 @@ def cached_library(path: str, partition: str) -> dict:
 
 
 def defect_model(cfg: SynthConfig) -> DefectModel:
-    key = ("model", cfg.exemplar_library, cfg.exemplar_share)
+    # Keyed by the library manifest's content, as the masks are (`cached_library`), so the
+    # priors and placement reach always come from the library actually sampled.
+    manifest = Path(cfg.exemplar_library) / "manifest.json" if cfg.exemplar_library else None
+    identity = hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest else None
+    key = ("model", cfg.exemplar_library, identity, cfg.exemplar_share)
     if key not in _CACHE:
         _CACHE[key] = _defect_model(cfg)
     return _CACHE[key]

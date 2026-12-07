@@ -143,3 +143,13 @@ def test_a_changed_mask_is_refused_on_load(tmp_path):
     import pytest
     with pytest.raises(SystemExit):
         exemplars.load_library(lib, "train")
+
+
+def test_support_reaching_the_image_edge_is_refused():
+    rng = np.random.default_rng(0)
+    parent = 0.1 + rng.normal(0, 0.001, (100, 140))
+    parent[45:56, 15:27] = 0.8                       # a whole object, partly cut off below
+    img = parent[:, 20:120]
+    ann = [{"index": 0, "class": "Dirt", "points": np.array([[1, 45], [8, 45], [8, 56], [1, 56]], float)}]
+    out = exemplars.extract_scan(img, ann, exemplars.ExtractConfig())
+    assert out[0].get("rejected") == "support touches the image border"

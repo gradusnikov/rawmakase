@@ -36,7 +36,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage
 
-EXTRACTOR_VERSION = 2  # 2: seeds inside the polygon, overlapping artifacts refused, mask digests
+EXTRACTOR_VERSION = 3  # 2: seeds inside the polygon, overlaps refused, mask digests; 3: support at the image edge refused
 CLASSES = ("Dust", "Dirt", "Short hair", "Long hair")
 SCRATCH = "Scratch"
 # Upstream (damage_generator/scans.py at bffc465) scales the polygons of these scans by 1.5.
@@ -197,6 +197,10 @@ def extract_scan(image: np.ndarray, annotations: list[dict], cfg: ExtractConfig)
         mask = np.clip(contrast / fg, 0, 1) * support
         ys, xs = np.nonzero(support)
         cy0, cy1, cx0, cx1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        # Support reaching the source image's edge is cut there: not an isolated shape.
+        if wx0 + cx0 == 0 or wy0 + cy0 == 0 or wx0 + cx1 == w or wy0 + cy1 == h:
+            r["rejected"] = "support touches the image border"
+            continue
         r.update({
             "mask": mask[cy0:cy1, cx0:cx1].astype(np.float32),
             "bbox": [int(wx0 + cx0), int(wy0 + cy0), int(wx0 + cx1), int(wy0 + cy1)],
