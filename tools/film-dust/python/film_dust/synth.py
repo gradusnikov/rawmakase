@@ -35,6 +35,7 @@ from scipy import ndimage
 
 from . import LABEL_CLEAN, LABEL_DEFECT, LABEL_IGNORE, native
 from .defects import SCANNER_PX_PER_MM, DefectModel, density_prior, layout, render
+from .defects import reach as defect_reach
 from .provenance import code_digest
 
 GENERATOR_VERSION = 3  # 2: canvas with context, centre-cropped; 3: physical defect model (`defects`), FILM-AA exemplars
@@ -290,19 +291,13 @@ def context_margin(cfg: SynthConfig) -> int:
     return int(np.ceil(4 * cfg.blur_sigma[1] + defocus)) + LABEL_REACH
 
 
-def defect_reach(px_per_mm: float) -> int:
-    """How far outside the canvas a defect's centre may lie and still reach into it: half
-    the longest hair, plus its defocus."""
-    model = DefectModel()
-    return int(np.ceil(model.long_hair_mm[1] * px_per_mm / 2 + 3 * model.soft_defocus_mm[1] * px_per_mm)) + 2
-
-
 _CACHE: dict = {}
 
 
 def cached_library(path: str, partition: str) -> dict:
     """This process's copy of a library partition (`exemplars.load_library`), loaded once."""
-    key = ("library", path, partition)
+    # Keyed by the manifest's content too, so a rebuilt library is never served stale.
+    key = ("library", path, partition, hashlib.sha256((Path(path) / "manifest.json").read_bytes()).hexdigest())
     if key not in _CACHE:
         from .exemplars import load_library
         _CACHE[key] = load_library(Path(path), partition)
@@ -319,12 +314,19 @@ def defect_model(cfg: SynthConfig) -> DefectModel:
 def _defect_model(cfg: SynthConfig) -> DefectModel:
     """The defect model of `cfg`: densities and class mix from the exemplar library's
     training scans when there is a library, else a fixed prior of the same form."""
+    max_px = 0.0
     if cfg.exemplar_library:
         densities, weights = density_prior(Path(cfg.exemplar_library), "train")
+        # The reach covers every exemplar any partition may draw, so arms and partitions
+        # share one placement region.
+        manifest = json.loads((Path(cfg.exemplar_library) / "manifest.json").read_text())
+        max_px = max((float(np.hypot(e["bbox"][2] - e["bbox"][0], e["bbox"][3] - e["bbox"][1]))
+                      for e in manifest["exemplars"] if e.get("id")), default=0.0)
     else:
         densities = [{"dust": 0.4, "hair": 0.06}]
         weights = {"dust": {"Dust": 0.8, "Dirt": 0.2}, "hair": {"Short hair": 0.75, "Long hair": 0.25}}
-    return DefectModel(exemplar_share=cfg.exemplar_share, densities=densities, class_weights=weights)
+    return DefectModel(exemplar_share=cfg.exemplar_share, densities=densities, class_weights=weights,
+                       max_exemplar_px=max_px)
 
 
 def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemplars: dict | None,
@@ -358,7 +360,7 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
         exemplars = cached_library(cfg.exemplar_library, partition)
     shapes = []
     if layout_rng.random() >= cfg.zero_defect_share:
-        reach = defect_reach(px_per_mm)
+        reach = defect_reach(model, px_per_mm)
         placed = layout(layout_rng, canvas + 2 * reach, px_per_mm, model)
         for d in placed:
             d["x"] -= reach
@@ -443,6 +445,9 @@ def _one(args) -> dict:
     s = generate(i, seed, cfg, sources, exemplars, partition)
     np.savez_compressed(out / f"{i:06d}.npz", clean=s["clean"], damaged=s["damaged"],
                         coverage=s["coverage"], label=s["label"])
+    # The written bytes' digest goes into samples.jsonl, which a run pins: a sample replaced
+    # later no longer matches its set's identity.
+    s["meta"]["npz_sha256"] = hashlib.sha256((out / f"{i:06d}.npz").read_bytes()).hexdigest()
     n = int((s["label"] == LABEL_DEFECT).sum())
     return {"meta": s["meta"], "defect_pixels": n, "grain_only_with_defects": int(not s["meta"]["defects"] and n > 0)}
 

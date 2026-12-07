@@ -456,3 +456,48 @@ def test_tensor_healing_matches_file_healing_and_the_benchmark_runs(tmp_path):
     c = report["conditions"]
     assert c["oracle"]["support_mean_abs_error"] < 0.5 * c["none"]["support_mean_abs_error"]
     assert c["oracle"]["outside_changed_px"] == 0
+
+
+@needs_native
+def test_a_replaced_sample_fails_its_sets_identity(tmp_path):
+    import pytest
+    from film_dust import train
+    synth.run(tmp_path / "s", 3, 1, synth.SynthConfig(size=64), "train", [], None)
+    assert train.verify_samples(tmp_path / "s")
+    d = dict(np.load(tmp_path / "s" / "000001.npz"))
+    d["label"] = np.ones_like(d["label"])
+    np.savez_compressed(tmp_path / "s" / "000001.npz", **d)
+    with pytest.raises(SystemExit):
+        train.verify_samples(tmp_path / "s")
+
+
+def test_a_moved_region_needs_its_review_again(tmp_path):
+    from PIL import Image
+    from film_dust import crops
+    regions_dir = tmp_path / "work" / "regions" / "validation"
+    (regions_dir / "annotations").mkdir(parents=True)
+    region = {"id": "f-random", "frame": "f", "x": 0, "y": 0, "size": 16, "stratum": "random"}
+    (regions_dir / "regions.json").write_text(json.dumps({"regions": [region]}))
+    Image.fromarray(np.zeros((16, 16), np.uint8)).save(regions_dir / "annotations" / "f-random.label.png")
+    crops.mark_reviewed(regions_dir, ["f-random"], "tester")
+    assert crops.review_status(regions_dir, [region])["f-random"] == "reviewed"
+    moved = {**region, "x": 100, "y": 200, "frame": "replacement"}
+    assert crops.review_status(regions_dir, [moved])["f-random"] == "changed"
+
+
+@needs_native
+def test_grain_is_measured_where_repairs_wrote_and_not_for_refusals(tmp_path):
+    from film_dust import repairbench
+    rng = np.random.default_rng(0)
+    clean = (0.4 * np.exp(rng.normal(0, 0.05, (96, 96)))).astype(np.float64)
+    support = np.zeros((96, 96), bool)
+    support[40:46, 40:46] = True
+    requested = np.zeros_like(support)
+    requested[36:50, 36:50] = True
+    damaged = clean.copy()
+    damaged[support] *= 0.3
+    flat = damaged.copy()
+    flat[requested] = 0.4                      # a repair that wipes out the grain
+    m = repairbench.measure(clean, damaged, flat, support, requested)
+    assert m["grain_ratio"] < 0.2
+    assert "grain_ratio" not in repairbench.measure(clean, damaged, damaged, support, requested, refused=True)

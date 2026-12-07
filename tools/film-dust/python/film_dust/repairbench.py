@@ -55,7 +55,7 @@ def heal(damaged: np.ndarray, confidence: np.ndarray, tmp: Path, **repair) -> tu
             json.loads((tmp / "out" / "heal.json").read_text())["outcome"])
 
 
-def measure(clean, damaged, healed, support, requested) -> dict:
+def measure(clean, damaged, healed, support, requested, refused: bool = False) -> dict:
     err = np.abs(healed.astype(np.float64) - clean)
     band = requested & ~support
     near = ndimage.binary_dilation(support, iterations=3)
@@ -67,10 +67,15 @@ def measure(clean, damaged, healed, support, requested) -> dict:
         "requested_px": int(requested.sum()), "false_px": int(false.sum()),
         "false_components": int(ndimage.label(false)[1]),
     }
-    repaired_clean = requested & ~near
-    if repaired_clean.sum() > 20:
+    # Grain preservation is measured where the repair actually wrote (true defects
+    # included), against the clean twin's detrended texture there; a refused request
+    # repaired nothing and takes no part. False repairs on clean film are reported apart.
+    if not refused:
+        repaired = requested & (np.abs(healed - damaged) > 1e-7)
         rc, rh = residual(clean), residual(healed)
-        out["grain_ratio"] = float(rh[repaired_clean].std() / max(rc[repaired_clean].std(), 1e-9))
+        for name, where in (("grain_ratio", repaired), ("false_grain_ratio", repaired & ~near)):
+            if where.sum() > 20:
+                out[name] = float(rh[where].std() / max(rc[where].std(), 1e-9))
     return out
 
 
@@ -88,12 +93,14 @@ def bench(samples: list[Path], pack: Path | None, runtime: Path | None, threshol
             row["none"] = measure(clean, damaged, damaged, support, np.zeros_like(support))
             healed, req, outcome = heal(damaged, support.astype(np.float32), tmp, threshold=0.5, dilation=dilation,
                                         max_coverage=max_coverage)
-            row["oracle"] = {**measure(clean, damaged, healed, support, req), "outcome": outcome}
+            row["oracle"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False)),
+                             "outcome": outcome}
             if pack:
                 conf = native.run_tensor(pack, damaged, tiled=True, runtime=runtime)
                 healed, req, outcome = heal(damaged, conf, tmp, threshold=threshold, dilation=dilation,
                                             max_coverage=max_coverage)
-                row["predicted"] = {**measure(clean, damaged, healed, support, req), "outcome": outcome}
+                row["predicted"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False)),
+                                    "outcome": outcome}
             rows.append(row)
     summary = {}
     for c in conditions:

@@ -73,7 +73,10 @@ def score_region(annotation: np.ndarray, confidence: np.ndarray, threshold: floa
     gt = [lab_g == i for i in range(1, ng + 1)]
     pr = [lab_p == j for j in range(1, np_ + 1)]
     gt_keep = [i for i, g in enumerate(gt) if not (g & excluded).any()]
-    pr_keep = [j for j, p in enumerate(pr) if not (p & excluded).any()]
+    # A prediction touching ignored pixels or the halo takes no part, unless it overlaps an
+    # annotated defect: labels often ring a defect with ignored pixels (an uncertain edge),
+    # and a prediction covering that defect must still be able to match it.
+    pr_keep = [j for j, p in enumerate(pr) if not (p & border).any() and ((p & gt_mask).any() or not (p & ignore).any())]
     pairs = match([gt[i] for i in gt_keep], [pr[j] for j in pr_keep], annotation.shape, tolerance)
     matched_gt = {gt_keep[a] for a, _ in pairs}
     matched_pr = {pr_keep[b] for _, b in pairs}

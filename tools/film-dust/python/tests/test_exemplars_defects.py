@@ -100,3 +100,46 @@ def test_a_defect_outside_the_canvas_still_reaches_in():
           "soft": False, "scale_jitter": 1.0, "angle": 0.0, "flip": False}]
     att, _ = defects.render(d, 100, defects.SCANNER_PX_PER_MM, model(1.0), library(), lambda k: np.random.default_rng(0))
     assert att[:, :10].max() > 0.5
+
+
+def test_tight_masks_keep_their_mass_when_resampled():
+    for mask in (np.ones((4, 5), np.float32), np.ones((1, 12), np.float32)):
+        out = defects.resample(mask, 0.36, 0.7, False, (0.2, 0.3))
+        expected = mask.sum() * 0.36 ** 2
+        assert abs(out.sum() - expected) < 0.1 * expected
+
+
+def test_the_reach_covers_the_longest_exemplar():
+    m = defects.DefectModel(max_exemplar_px=603.0)
+    r = defects.reach(m, defects.SCANNER_PX_PER_MM)
+    assert r >= 603.0 * defects.SCANNER_PX_PER_MM / defects.EXEMPLAR_PX_PER_MM * m.scale_jitter[1] / 2
+
+
+def test_overlapping_and_outside_artifacts_are_refused():
+    rng = np.random.default_rng(0)
+    img = 0.1 + rng.normal(0, 0.001, (100, 100))
+    img[49:52, 57:59] = 0.8                     # bright, but outside the annotation
+    out = exemplars.extract_scan(img, [{"index": 0, "class": "Dust", "points": poly(50, 50, 5)}], exemplars.ExtractConfig())
+    assert out[0].get("rejected")
+    img = 0.1 + rng.normal(0, 0.001, (100, 120))
+    img[48:53, 20:100] = 0.8                    # a hair
+    img[45:56, 55:66] = 0.9                     # a speck on it
+    anns = [{"index": 0, "class": "Long hair", "points": np.array([[18, 46], [102, 46], [102, 55], [18, 55]], float)},
+            {"index": 1, "class": "Dust", "points": poly(60, 50, 7)}]
+    out = {r["index"]: r for r in exemplars.extract_scan(img, anns, exemplars.ExtractConfig())}
+    assert out[1].get("rejected") == "overlaps another annotation"
+    assert out[0].get("rejected") == "overlaps another annotation"
+
+
+def test_a_changed_mask_is_refused_on_load(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    mask = np.ones((3, 3), np.float32)
+    np.savez(lib / "S.npz", S_1=mask)
+    (lib / "manifest.json").write_text(json.dumps({"scans": {}, "exemplars": [
+        {"id": "S#1", "scan": "S", "class": "Dust", "partition": "train", "mask_sha256": exemplars.mask_digest(mask)}]}))
+    assert len(exemplars.load_library(lib, "train")["Dust"]) == 1
+    np.savez(lib / "S.npz", S_1=mask * 0.5)
+    import pytest
+    with pytest.raises(SystemExit):
+        exemplars.load_library(lib, "train")

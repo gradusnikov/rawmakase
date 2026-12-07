@@ -58,6 +58,8 @@ class DefectModel:
     hair_width_mm: tuple = (0.005, 0.021)
     short_hair_mm: tuple = (0.1, 0.5)
     long_hair_mm: tuple = (0.5, 2.5)
+    # The largest exemplar's extent (its diagonal) in source pixels, for the placement reach.
+    max_exemplar_px: float = 0.0
 
 
 def density_prior(library: Path, partition: str = "train") -> tuple[list, dict]:
@@ -113,6 +115,9 @@ def resample(mask: np.ndarray, scale: float, angle: float, flip: bool, frac: tup
     offset `frac` (y, x), on a 4× grid averaged back to pixels (area-integrated)."""
     if flip:
         mask = mask[:, ::-1]
+    # Zero-padded first: a mask cropped tight to its support has foreground on its edge,
+    # which the interpolation must blend toward empty film, not cut off.
+    mask = np.pad(mask, 2)
     h, w = mask.shape
     extent = int(np.ceil(np.hypot(h, w) * scale)) + 4
     n = extent * SUPER
@@ -186,3 +191,12 @@ def render(defects: list[dict], canvas: int, px_per_mm: float, model: DefectMode
             att[ys, xs] = np.maximum(att[ys, xs], d["opacity"] * piece)
         record.append({**{k2: (round(v, 4) if isinstance(v, float) else v) for k2, v in d.items()}, **shape})
     return np.clip(att, 0, 1), record
+
+
+def reach(model: DefectModel, px_per_mm: float) -> int:
+    """How far outside the canvas a defect's centre may lie and still reach into it: half
+    the longest shape either family can draw (procedural hair, or the largest exemplar at
+    the largest scale jitter, rotated), plus its strongest defocus. Shared by paired arms."""
+    procedural = model.long_hair_mm[1] * px_per_mm * model.scale_jitter[1]
+    exemplar = model.max_exemplar_px * px_per_mm / EXEMPLAR_PX_PER_MM * model.scale_jitter[1]
+    return int(np.ceil(max(procedural, exemplar) / 2 + 3 * model.soft_defocus_mm[1] * px_per_mm)) + 4

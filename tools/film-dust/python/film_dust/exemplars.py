@@ -36,7 +36,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage
 
-EXTRACTOR_VERSION = 1
+EXTRACTOR_VERSION = 2  # 2: seeds inside the polygon, overlapping artifacts refused, mask digests
 CLASSES = ("Dust", "Dirt", "Short hair", "Long hair")
 SCRATCH = "Scratch"
 # Upstream (damage_generator/scans.py at bffc465) scales the polygons of these scans by 1.5.
@@ -56,6 +56,7 @@ class ExtractConfig:
     min_peak_snr: float = 8.0           # an artifact's robust foreground must reach this
     max_fill: float = 0.92              # support filling more of the search region than this is refused
     scratch_margin: int = 12            # artifacts this close to a scratch are refused
+    max_overlap: float = 0.05           # share of support inside another annotation tolerated
     version: int = EXTRACTOR_VERSION
     extra: dict = field(default_factory=dict)
 
@@ -172,7 +173,8 @@ def extract_scan(image: np.ndarray, annotations: list[dict], cfg: ExtractConfig)
         yy, xx = np.mgrid[0:shape[0], 0:shape[1]]
         contrast = win - (coef[0] + coef[1] * xx + coef[2] * yy)
         search = ndimage.binary_dilation(poly, iterations=cfg.search_margin) & ~(others & ~poly)
-        seed = search & (contrast > cfg.seed_snr * sigma)
+        # Seeds lie inside the annotation itself; support may grow from them into the margin.
+        seed = poly & (contrast > cfg.seed_snr * sigma)
         if not seed.any():
             r["rejected"] = "no pixel clearly above the background"
             continue
@@ -186,6 +188,11 @@ def extract_scan(image: np.ndarray, annotations: list[dict], cfg: ExtractConfig)
             continue
         if support.sum() > cfg.max_fill * search.sum():
             r["rejected"] = "support fills its search region"
+            continue
+        # An artifact overlapping another annotation (a speck on a hair, two specks fused)
+        # is not an isolated shape of its class: refused rather than kept under one label.
+        if (support & others).sum() > cfg.max_overlap * support.sum():
+            r["rejected"] = "overlaps another annotation"
             continue
         mask = np.clip(contrast / fg, 0, 1) * support
         ys, xs = np.nonzero(support)
@@ -239,7 +246,9 @@ def build(source: Path, out: Path, partition: dict[str, str], cfg: ExtractConfig
     if missing:
         raise SystemExit(f"no partition for {missing}")
     out.mkdir(parents=True)
-    manifest = {"extractor": asdict(cfg), "provenance": provenance, "scans": {}, "exemplars": []}
+    from .provenance import code_digest
+    manifest = {"extractor": asdict(cfg), "extractor_code": code_digest(), "provenance": provenance, "scans": {},
+                "exemplars": []}
     for p in scans:
         anns = polygons(p.with_suffix(".json"), transforms.get(p.stem, 1.0))
         image = load_scan(p, cfg.convention)
@@ -250,6 +259,7 @@ def build(source: Path, out: Path, partition: dict[str, str], cfg: ExtractConfig
                 eid = f"{p.stem}#{r['index']}"
                 masks[eid] = r.pop("mask")
                 r["id"] = eid
+                r["mask_sha256"] = mask_digest(masks[eid])
             r["scan"] = p.stem
             r["partition"] = partition[p.stem]
             manifest["exemplars"].append(r)
@@ -262,8 +272,14 @@ def build(source: Path, out: Path, partition: dict[str, str], cfg: ExtractConfig
     return manifest
 
 
+def mask_digest(mask: np.ndarray) -> str:
+    m = np.ascontiguousarray(mask, np.float32)
+    return hashlib.sha256(str(m.shape).encode() + m.tobytes()).hexdigest()
+
+
 def load_library(folder: Path, partition: str) -> dict[str, list[tuple[str, np.ndarray]]]:
-    """Accepted exemplars of `partition` by class: (id, float mask) pairs."""
+    """Accepted exemplars of `partition` by class: (id, float mask) pairs, each checked
+    against the digest its manifest recorded when it was extracted."""
     manifest = json.loads((folder / "manifest.json").read_text())
     by_scan: dict[str, list[dict]] = {}
     for e in manifest["exemplars"]:
@@ -273,5 +289,8 @@ def load_library(folder: Path, partition: str) -> dict[str, list[tuple[str, np.n
     for scan, entries in sorted(by_scan.items()):
         masks = np.load(folder / f"{scan}.npz")
         for e in entries:
-            out[e["class"]].append((e["id"], masks[e["id"].replace("#", "_")].astype(np.float32)))
+            mask = masks[e["id"].replace("#", "_")].astype(np.float32)
+            if mask_digest(mask) != e.get("mask_sha256"):
+                raise SystemExit(f"exemplar {e['id']} in {folder} doesn't match its recorded digest")
+            out[e["class"]].append((e["id"], mask))
     return out

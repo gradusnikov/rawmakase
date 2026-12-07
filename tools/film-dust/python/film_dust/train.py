@@ -175,9 +175,29 @@ def data_identity(cfg: dict, base: Path) -> dict:
         config = json.loads((folder / "config.json").read_text()) if (folder / "config.json").exists() else {}
         sets[d] = {"config": sha256_file(folder / "config.json"), "samples": sha256_file(folder / "samples.jsonl"),
                    "count": len(list(folder.glob("*.npz"))), "sources_record": config.get("sources_record"),
-                   "exemplar_manifest": config.get("exemplar_manifest")}
+                   "exemplar_manifest": config.get("exemplar_manifest"), "verified": verify_samples(folder)}
     ir = data.get("ir") or {}
     return {"synthetic": sets, "ir_split": sha256_file(base / ir["split"]) if ir.get("split") else None}
+
+
+def verify_samples(folder: Path) -> bool:
+    """Checks every sample file of a synthetic set against the digest its samples.jsonl
+    recorded when it was written; refuses a set whose files changed. Sets from before
+    digests were recorded can't be verified (False)."""
+    log = folder / "samples.jsonl"
+    if not log.exists():
+        return False
+    rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+    if not rows or any("npz_sha256" not in r for r in rows):
+        return False
+    files = sorted(folder.glob("*.npz"))
+    if len(files) != len(rows):
+        raise SystemExit(f"{folder} holds {len(files)} samples, its log {len(rows)}")
+    for r in rows:
+        f = folder / f"{r['index']:06d}.npz"
+        if sha256_file(f) != r["npz_sha256"]:
+            raise SystemExit(f"{f} doesn't match the digest recorded when it was made")
+    return True
 
 
 def code_revision() -> str | None:
@@ -312,6 +332,10 @@ def train(config_path: Path) -> dict:
             sched.step()
         if step % every == 0 or step == steps:
             metrics = evaluate_synthetic(model, val_dirs, device) if val_dirs else {"dice": -float(loss)}
+            # Each validation set (a stratum: procedural, exemplar, grain-only, per domain) is
+            # also reported on its own, so a pooled score can't hide a stratum's regression.
+            if len(val_dirs) > 1:
+                metrics["strata"] = {str(d.relative_to(base)): evaluate_synthetic(model, [d], device) for d in val_dirs}
             metrics.update({"step": step, "loss": loss.item()})
             passed = True
             if baseline is not None and guard.get("recall_drop") is not None:

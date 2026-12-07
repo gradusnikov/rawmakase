@@ -87,6 +87,7 @@ def data_main(argv=None):
     s.add_argument("--exemplars", type=Path, help="FILM-AA exemplar library (exemplars.build); its training scans also "
                    "give the defect densities")
     s.add_argument("--exemplar-share", type=float, default=0.0, help="share of defects given an exemplar shape")
+    s.add_argument("--zero-defect-share", type=float, help="share of samples with no defect (1: a grain-only set)")
     s.add_argument("--size", type=int, default=512)
     s.add_argument("--grain-calibration", type=Path, help="JSON from `grain-calibrate`")
     s.add_argument("--jobs", type=int, default=1)
@@ -204,6 +205,8 @@ def data_main(argv=None):
         from dataclasses import replace
         if a.defect_scale:
             cfg = replace(cfg, defect_scale=tuple(a.defect_scale))
+        if a.zero_defect_share is not None:
+            cfg = replace(cfg, zero_defect_share=a.zero_defect_share)
         if a.exemplars:
             cfg = replace(cfg, exemplar_library=str(a.exemplars.resolve()), exemplar_share=a.exemplar_share)
         elif a.exemplar_share:

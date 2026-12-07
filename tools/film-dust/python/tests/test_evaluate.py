@@ -61,3 +61,13 @@ def test_evaluation_counts_only_reviewed_regions(tmp_path):
     Image.fromarray(np.full((16, 16), 7, np.uint8)).save(regions_dir / "annotations" / "f-1.label.png")
     with pytest.raises(SystemExit):
         crops.mark_reviewed(regions_dir, ["f-1"], "tester")
+
+
+def test_a_defect_ringed_by_ignored_pixels_can_still_be_found():
+    a = np.zeros((64, 64), np.uint8)
+    a[28:36, 28:36] = 2          # the ring an IR label puts round a defect
+    a[30:34, 30:34] = 1
+    c = np.zeros((64, 64), np.float32)
+    c[29:35, 29:35] = 0.9        # covers the defect and spills into its ring
+    r = evaluate.score_region(a, c, 0.5, halo=4, tolerance=3)
+    assert (r["defects"], r["found"], r["false"]) == (1, 1, 0)

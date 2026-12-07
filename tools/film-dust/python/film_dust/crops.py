@@ -133,6 +133,15 @@ def check_label(path: Path, size: int) -> np.ndarray:
     return label
 
 
+def region_identity(regions_dir: Path, region: dict) -> dict:
+    """What a review was of: the region's definition and its frame's prepared source (the
+    `prepared.json` stamp: the file's digest and mode), so a moved region or a refreshed
+    source asks for the review again."""
+    stamp = regions_dir.parent.parent / "canonical" / region["frame"] / "prepared.json"
+    source = json.loads(stamp.read_text()) if stamp.exists() else None
+    return {"region": {k: region[k] for k in ("id", "frame", "x", "y", "size", "stratum")}, "source": source}
+
+
 def mark_reviewed(regions_dir: Path, ids: list[str], reviewer: str) -> dict:
     """Records each region of `ids` as completely reviewed: its label image checked and its
     digest kept, so a later edit makes it unreviewed again. An untouched template counts as
@@ -150,7 +159,8 @@ def mark_reviewed(regions_dir: Path, ids: list[str], reviewer: str) -> dict:
         except ValueError as e:
             raise SystemExit(str(e))
         record[rid] = {"sha256": label_digest(label), "reviewer": reviewer,
-                       "reviewed": dt.datetime.now().isoformat(timespec="seconds")}
+                       "reviewed": dt.datetime.now().isoformat(timespec="seconds"),
+                       **region_identity(regions_dir, regions[rid])}
     path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
     return record
 
@@ -171,7 +181,8 @@ def review_status(regions_dir: Path, regions: list[dict]) -> dict:
         entry = record.get(r["id"])
         if entry is None:
             status[r["id"]] = "unreviewed"
-        elif entry["sha256"] != label_digest(label):
+        elif entry["sha256"] != label_digest(label) or \
+                {k: entry.get(k) for k in ("region", "source")} != region_identity(regions_dir, r):
             status[r["id"]] = "changed"
         else:
             status[r["id"]] = "reviewed"
