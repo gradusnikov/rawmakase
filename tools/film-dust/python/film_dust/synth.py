@@ -63,8 +63,12 @@ class SynthConfig:
     coverage_positive: float = 0.25
     coverage_ignore: float = 0.02
     version: int = GENERATOR_VERSION
-    # The grain calibration the ranges came from, when they did (`grainstats`).
+    # The grain calibration the ranges came from, when they did (`grainstats`): the
+    # (Amount, Size) grid points whose grain matched the measured film, sampled with a
+    # jitter of half a grid step, in place of the independent ranges above.
     calibration: str | None = None
+    grain_points: tuple = ()
+    grain_steps: tuple = (0.0, 0.0)
     extra: dict = field(default_factory=dict)
 
     def calibrated(self, path: Path) -> "SynthConfig":
@@ -74,7 +78,9 @@ class SynthConfig:
             raise SystemExit(f"{path} chose no grain range: {data.get('note')}")
         from dataclasses import replace
         return replace(self, grain_amount=tuple(data["grain_amount"]), grain_size=tuple(data["grain_size"]),
-                       grain_roughness=(data["roughness"], data["roughness"]), calibration=str(path))
+                       grain_roughness=(data["roughness"], data["roughness"]), calibration=str(path),
+                       grain_points=tuple(tuple(p) for p in data.get("grain_points", ())),
+                       grain_steps=tuple(data.get("steps", (0.0, 0.0))))
 
 
 def sample_rng(seed: int, index: int, stream: str, partition: str) -> np.random.Generator:
@@ -188,8 +194,15 @@ def srgb_decode(v):
 def add_grain(transmission: np.ndarray, rng: np.random.Generator, cfg: SynthConfig) -> tuple[np.ndarray, dict]:
     if rng.random() < cfg.zero_grain_share:
         return transmission, {"amount": 0.0}
-    params = {"amount": uniform(rng, cfg.grain_amount), "size": uniform(rng, cfg.grain_size),
-              "roughness": uniform(rng, cfg.grain_roughness), "seed": int(rng.integers(0, 2**31))}
+    if cfg.grain_points:
+        a, s = cfg.grain_points[int(rng.integers(len(cfg.grain_points)))]
+        da, ds = cfg.grain_steps
+        params = {"amount": float(np.clip(a + rng.uniform(-da / 2, da / 2), 0, 1)),
+                  "size": float(np.clip(s + rng.uniform(-ds / 2, ds / 2), 0, 1)),
+                  "roughness": uniform(rng, cfg.grain_roughness), "seed": int(rng.integers(0, 2**31))}
+    else:
+        params = {"amount": uniform(rng, cfg.grain_amount), "size": uniform(rng, cfg.grain_size),
+                  "roughness": uniform(rng, cfg.grain_roughness), "seed": int(rng.integers(0, 2**31))}
     encoded = srgb_encode(np.clip(transmission, 0, 1)).astype(np.float32)
     grained = native.grain(encoded, params["amount"], params["size"], params["roughness"], params["seed"],
                            edge=cfg.grain_edge)

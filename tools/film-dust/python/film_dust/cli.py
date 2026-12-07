@@ -179,7 +179,14 @@ def data_main(argv=None):
         # as soon as it exists, so none is ever left without its partition.
         for raw, name, shoot, part in plan:
             # `meta.json` is written last: without it a folder is a failed development.
-            if not (a.out / name / "meta.json").exists():
+            # A complete folder is reused only for the RAW its own meta.json names.
+            done = a.out / name / "meta.json"
+            if done.exists():
+                made_from = json.loads(done.read_text()).get("input")
+                if made_from != str(raw):
+                    raise SystemExit(f"{a.out / name} was developed from {made_from}, not {raw}; "
+                                     "remove it or rename one of the RAWs")
+            else:
                 try:
                     native.run("develop-source", raw, "--out", a.out / name)
                 except RuntimeError as e:

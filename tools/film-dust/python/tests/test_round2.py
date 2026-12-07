@@ -85,7 +85,7 @@ def develop(tmp_path, monkeypatch, assign, reassign=False):
         np.save(out / "linear.npy", np.full((8, 8, 3), 0.2, np.float32))
         if "fail" in str(args[1]):
             raise RuntimeError("meta.json could not be written")
-        (out / "meta.json").write_text("{}")
+        (out / "meta.json").write_text(json.dumps({"input": str(args[1])}))
         return ""
     monkeypatch.setattr(native, "run", fake)
     argv = ["develop-sources", "--out", str(tmp_path / "src"), "--assign", *assign]
@@ -169,3 +169,27 @@ def test_a_failed_development_leaves_nothing_usable(tmp_path, monkeypatch):
     assert record == {}
     assert (tmp_path / "src" / "sources.json").exists()
     assert not (tmp_path / "src" / "a__fail_1").exists()
+
+
+def test_an_unrecorded_folder_is_reused_only_for_its_own_raw(tmp_path, monkeypatch):
+    import pytest
+    from film_dust import synth as synth_module
+    (tmp_path / "a__summer").mkdir()
+    (tmp_path / "a__summer" / "IMG_1.CR2").write_bytes(b"x")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "summer__IMG_1.CR2").write_bytes(b"x")
+    real_write = synth_module.write_sources_record
+    calls = {"n": 0}
+
+    def failing(folder, record):
+        calls["n"] += 1
+        if calls["n"] == 2:  # the save after the first development fails
+            raise OSError("disk full")
+        real_write(folder, record)
+    monkeypatch.setattr(synth_module, "write_sources_record", failing)
+    with pytest.raises(OSError):
+        develop(tmp_path, monkeypatch, [f"{tmp_path}/a__summer=train"])
+    monkeypatch.setattr(synth_module, "write_sources_record", real_write)
+    with pytest.raises(SystemExit):
+        develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
+    assert synth_module.source_partition(tmp_path / "src" / "a__summer__IMG_1") is None

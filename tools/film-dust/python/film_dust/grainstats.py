@@ -88,10 +88,13 @@ def synthetic(amount: float, size: float, roughness: float, levels=(0.05, 0.15, 
 
 
 def calibrate(real: dict, amounts=np.linspace(0.05, 1.0, 12), sizes=np.linspace(0.0, 1.0, 11),
-              roughness: float = 0.5, margin: float = 0.25) -> dict:
-    """Generator grain bounds whose statistics cover the real p5..p95 range."""
+              roughness: float = 0.5, margin: float = 0.25, corr_margin: float = 0.08) -> dict:
+    """The generator grain settings whose statistics fall inside the real p5..p95 range
+    (widened by `margin` relatively for the deviation and `corr_margin` absolutely for
+    the autocorrelation): the grid points themselves, which synthesis samples around,
+    and their bounds for reference."""
     lo_d, hi_d = real["deviation"]["p5"] * (1 - margin), real["deviation"]["p95"] * (1 + margin)
-    lo_c, hi_c = real["autocorrelation"]["p5"] - margin, real["autocorrelation"]["p95"] + margin
+    lo_c, hi_c = real["autocorrelation"]["p5"] - corr_margin, real["autocorrelation"]["p95"] + corr_margin
     grid = []
     for a in amounts:
         for s in sizes:
@@ -100,8 +103,10 @@ def calibrate(real: dict, amounts=np.linspace(0.05, 1.0, 12), sizes=np.linspace(
             grid.append({"amount": float(a), "size": float(s), "deviation": d, "autocorrelation": c,
                          "inside": bool(lo_d <= d <= hi_d and lo_c <= c <= hi_c)})
     inside = [g for g in grid if g["inside"]]
-    result = {"real": real, "grid": grid, "margin": margin, "roughness": roughness}
+    result = {"real": real, "grid": grid, "margin": margin, "corr_margin": corr_margin, "roughness": roughness,
+              "steps": [float(amounts[1] - amounts[0]), float(sizes[1] - sizes[0])]}
     if inside:
+        result["grain_points"] = [[g["amount"], g["size"]] for g in inside]
         result["grain_amount"] = [min(g["amount"] for g in inside), max(g["amount"] for g in inside)]
         result["grain_size"] = [min(g["size"] for g in inside), max(g["size"] for g in inside)]
         dev = [g["deviation"] for g in inside]
