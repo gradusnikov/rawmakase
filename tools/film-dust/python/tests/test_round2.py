@@ -1,4 +1,5 @@
 """Silver B&W rolls, stratified splits, grain statistics and developed sources."""
+import pytest
 import json
 from pathlib import Path
 
@@ -536,3 +537,50 @@ def test_validation_sets_outside_the_config_folder_are_reported(tmp_path):
         "validation": {"synthetic": [str(data / "va"), str(data / "vb")], "every": 2, "patience": None, "select": "dice"}}))
     summary = train.train(tmp_path / "configs" / "run.json")
     assert set(summary["history"][0]["strata"]) == {str(data / "va"), str(data / "vb")}
+
+
+def test_broad_control_and_treatment_pair_outside_the_broad_defects(tmp_path):
+    from dataclasses import replace
+    base = synth.SynthConfig(size=96, zero_defect_share=0.0, defect_scale=(0.35, 0.35))
+    plain = synth.generate(3, 7, base, [], None, "train")
+    control = synth.generate(3, 7, replace(base, broad_density=0.0), [], None, "train")
+    treated = synth.generate(3, 7, replace(base, broad_density=0.2), [], None, "train")
+    assert np.array_equal(plain["clean"], synth.generate(3, 7, base, [], None, "train")["clean"])
+    assert np.array_equal(control["clean"], treated["clean"])
+    broad = [d for d in treated["meta"]["defects"] if d["family"] == "broad"]
+    assert broad and not any(d["family"] == "broad" for d in control["meta"]["defects"])
+    ordinary = lambda s: [d for d in s["meta"]["defects"] if d["family"] != "broad"]
+    assert ordinary(control) == ordinary(treated)
+
+
+@pytest.mark.parametrize("flag", [["--broad-density", "-0.1"], ["--broad-density", "nan"],
+                                  ["--soft-share", "1.5"], ["--soft-share", "inf"],
+                                  ["--soft-defocus-mm", "-0.1", "-0.01"], ["--soft-defocus-mm", "0.1", "0.01"]])
+def test_nonsense_synthesis_settings_are_refused_before_writing(tmp_path, flag):
+    from film_dust.cli import data_main
+    with pytest.raises(SystemExit):
+        data_main(["synthesize", "--out", str(tmp_path / "s"), "--partition", "train", "--count", "1", "--size", "64", *flag])
+    assert not (tmp_path / "s").exists()
+
+
+def test_zero_valued_broad_and_soft_settings_are_accepted(tmp_path):
+    from film_dust.cli import data_main
+    data_main(["synthesize", "--out", str(tmp_path / "s"), "--partition", "train", "--count", "1", "--size", "64",
+               "--broad-density", "0", "--soft-share", "0", "--soft-defocus-mm", "0", "0"])
+    cfg = json.loads((tmp_path / "s" / "config.json").read_text())
+    assert cfg["config"]["broad_density"] == 0.0 and cfg["defect_model"]["broad_density"] == 0.0
+
+
+def test_damage_left_outside_a_tight_request_is_measured():
+    from film_dust import repairbench
+    clean = np.full((64, 64), 0.5)
+    damaged = clean.copy()
+    damaged[20:40, 20:40] = 0.45                 # halo
+    damaged[27:33, 27:33] = 0.1                  # core
+    support = np.zeros((64, 64), bool)
+    support[27:33, 27:33] = True
+    healed = damaged.copy()
+    healed[support] = 0.5                        # the core repaired, the halo left
+    m = repairbench.measure(clean, damaged, healed, support, support)
+    assert m["extent_px"] == 400 and m["extent_left_px"] == 364
+    assert abs(m["extent_left_abs_error"] / 364 - 0.05) < 1e-9

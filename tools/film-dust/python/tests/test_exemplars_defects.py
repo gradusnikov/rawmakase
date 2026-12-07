@@ -153,3 +153,41 @@ def test_support_reaching_the_image_edge_is_refused():
     ann = [{"index": 0, "class": "Dirt", "points": np.array([[1, 45], [8, 45], [8, 56], [1, 56]], float)}]
     out = exemplars.extract_scan(img, ann, exemplars.ExtractConfig())
     assert out[0].get("rejected") == "support touches the image border"
+
+
+def test_soft_defocus_settings_reach_the_model_and_the_margin():
+    from dataclasses import replace
+    from film_dust import synth
+    base = synth.SynthConfig()
+    soft = replace(base, soft_share=0.6, soft_defocus_mm=(0.03, 0.12))
+    m = synth.defect_model(soft)
+    assert m.soft_share == 0.6 and m.soft_defocus_mm == (0.03, 0.12)
+    assert synth.defect_model(base).soft_share == defects.DefectModel().soft_share
+    assert synth.context_margin(soft) > synth.context_margin(base)
+
+
+
+def test_broad_defects_keep_a_dark_core_and_need_their_own_density():
+    m = defects.DefectModel()
+    assert defects.broad_layout(np.random.default_rng(0), 512, 50.0, m) == []
+    from dataclasses import replace
+    b = replace(m, broad_density=0.05)
+    placed = defects.broad_layout(np.random.default_rng(1), 2000, 50.0, b)
+    assert 50 < len(placed) < 110          # Poisson around 0.05 × 40 mm × 40 mm = 80
+    for d in placed:
+        sigma_mm = d["defocus_px"] / 50.0
+        assert b.broad_defocus_mm[0] - 1e-9 <= sigma_mm <= b.broad_defocus_mm[1] + 1e-9
+        assert sigma_mm <= max(b.broad_defocus_mm[0], d["size_mm"] / b.broad_min_size_ratio) + 1e-9
+    # A blob 0.8 mm across with sigma 0.15 mm renders with a near-opaque centre (theory 97%)
+    # and its halo is kept to the kernel's reach.
+    blob = {"family": "broad", "class": "Broad blob", "x": 100.0, "y": 100.0, "opacity": 1.0,
+            "defocus_px": 0.15 * 50, "size_mm": 0.8, "angle": 0.0, "flip": False, "scale_jitter": 1.0, "soft": True}
+    att, _ = defects.render([blob], 200, 50.0, b, None, lambda k: np.random.default_rng(k))
+    assert att.max() > 0.85
+    assert att[100, 100 + int(0.4 * 50 + 3 * 7.5)] > 0.0     # tail past three sigmas is kept
+    assert defects.reach(replace(m, broad_density=0.0), 50.0) > defects.reach(m, 50.0)
+
+
+def test_max_defocus_counts_sharp_blur_too():
+    m = defects.DefectModel(soft_defocus_mm=(0.0, 0.0))
+    assert defects.max_defocus_mm(m) == m.sharp_defocus_mm[1]

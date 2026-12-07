@@ -34,7 +34,7 @@ import numpy as np
 from scipy import ndimage
 
 from . import LABEL_CLEAN, LABEL_DEFECT, LABEL_IGNORE, native
-from .defects import SCANNER_PX_PER_MM, DefectModel, density_prior, layout, render
+from .defects import SCANNER_PX_PER_MM, DefectModel, broad_layout, density_prior, layout, render
 from .defects import reach as defect_reach
 from .provenance import code_digest
 
@@ -78,6 +78,11 @@ class SynthConfig:
     # shapes and densities from, and the share of defects given an exemplar shape.
     exemplar_library: str | None = None
     exemplar_share: float = 0.0
+    # The share of strongly out-of-focus defects and their defocus range in mm (dust on the
+    # base side or on a holder's glass); None keeps the defect model's defaults.
+    soft_share: float | None = None
+    soft_defocus_mm: tuple[float, float] | None = None
+    broad_density: float | None = None   # `DefectModel.broad_density`, per mm²
     grain_points: tuple = ()
     grain_steps: tuple = (0.0, 0.0)
     extra: dict = field(default_factory=dict)
@@ -287,7 +292,10 @@ def context_margin(cfg: SynthConfig) -> int:
     crop of a larger frame. Defects are placed beyond the canvas too (`defect_reach`), so
     one lying just outside still contributes."""
     px_per_mm = SCANNER_PX_PER_MM * cfg.defect_scale[1]
-    defocus = 3 * DefectModel().soft_defocus_mm[1] * px_per_mm
+    model = defect_model(cfg)
+    ordinary = 3 * max(model.sharp_defocus_mm[1], model.soft_defocus_mm[1])
+    broad = 4 * model.broad_defocus_mm[1] if model.broad_density is not None else 0.0
+    defocus = max(ordinary, broad) * px_per_mm
     return int(np.ceil(4 * cfg.blur_sigma[1] + defocus)) + LABEL_REACH
 
 
@@ -309,10 +317,29 @@ def defect_model(cfg: SynthConfig) -> DefectModel:
     # priors and placement reach always come from the library actually sampled.
     manifest = Path(cfg.exemplar_library) / "manifest.json" if cfg.exemplar_library else None
     identity = hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest else None
-    key = ("model", cfg.exemplar_library, identity, cfg.exemplar_share)
+    key = ("model", cfg.exemplar_library, identity, cfg.exemplar_share, cfg.soft_share,
+           tuple(cfg.soft_defocus_mm) if cfg.soft_defocus_mm else None, cfg.broad_density)
     if key not in _CACHE:
         _CACHE[key] = _defect_model(cfg)
     return _CACHE[key]
+
+
+def validate(cfg: SynthConfig) -> None:
+    """Refuses settings that would quietly make a different set from the one asked for."""
+    def finite(v):
+        return isinstance(v, (int, float)) and np.isfinite(v)
+    for name in ("zero_grain_share", "zero_defect_share", "exemplar_share", "soft_share"):
+        v = getattr(cfg, name)
+        if v is not None and not (finite(v) and 0 <= v <= 1):
+            raise SystemExit(f"{name} must be a share between 0 and 1, not {v}")
+    for name in ("soft_defocus_mm", "defect_scale"):
+        v = getattr(cfg, name)
+        if v is not None and not (len(v) == 2 and all(finite(x) for x in v) and 0 <= v[0] <= v[1]):
+            raise SystemExit(f"{name} must be an ordered pair of non-negative numbers, not {v}")
+    if cfg.defect_scale[0] <= 0:
+        raise SystemExit(f"defect_scale must be positive, not {cfg.defect_scale}")
+    if cfg.broad_density is not None and not (finite(cfg.broad_density) and cfg.broad_density >= 0):
+        raise SystemExit(f"broad_density must be a non-negative number of defects per mm², not {cfg.broad_density}")
 
 
 def _defect_model(cfg: SynthConfig) -> DefectModel:
@@ -329,8 +356,14 @@ def _defect_model(cfg: SynthConfig) -> DefectModel:
     else:
         densities = [{"dust": 0.4, "hair": 0.06}]
         weights = {"dust": {"Dust": 0.8, "Dirt": 0.2}, "hair": {"Short hair": 0.75, "Long hair": 0.25}}
+    validate(cfg)
+    soft = {"broad_density": cfg.broad_density}
+    if cfg.soft_share is not None:
+        soft["soft_share"] = cfg.soft_share
+    if cfg.soft_defocus_mm is not None:
+        soft["soft_defocus_mm"] = tuple(cfg.soft_defocus_mm)
     return DefectModel(exemplar_share=cfg.exemplar_share, densities=densities, class_weights=weights,
-                       max_exemplar_px=max_px)
+                       max_exemplar_px=max_px, **soft)
 
 
 def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemplars: dict | None,
@@ -371,6 +404,17 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
             d["y"] -= reach
         attenuation, shapes = render(placed, canvas, px_per_mm, model, exemplars,
                                      lambda k: sample_rng(seed, index, f"shape/{k}", partition))
+        if model.broad_density is not None:
+            # Broad defects from their own streams, so a set differing only in their
+            # density pairs with this one in everything else.
+            broad = broad_layout(sample_rng(seed, index, "broad", partition), canvas + 2 * reach, px_per_mm, model)
+            for d in broad:
+                d["x"] -= reach
+                d["y"] -= reach
+            extra, records = render(broad, canvas, px_per_mm, model, None,
+                                    lambda k: sample_rng(seed, index, f"broad-shape/{k}", partition))
+            attenuation = np.maximum(attenuation, extra)
+            shapes += records
     else:
         attenuation = np.zeros((canvas, canvas))
     clean_t = grained
@@ -462,6 +506,7 @@ def run(out: Path, count: int, seed: int, cfg: SynthConfig, partition: str,
     exemplars, into `out/NNNNNN.npz` with `out/samples.jsonl` and `out/config.json`.
     Each sample depends only on its index and the seed, so `jobs` processes give the
     same files as one."""
+    validate(cfg)
     sources = [s for s in sources if is_source(s) and source_partition(s) == partition]
     library_info = None
     if cfg.exemplar_library:
@@ -476,6 +521,9 @@ def run(out: Path, count: int, seed: int, cfg: SynthConfig, partition: str,
     (out / "config.json").write_text(json.dumps({"config": asdict(cfg), "seed": seed, "partition": partition,
                                                  "sources_record": record_digests or None,
                                                  "exemplar_manifest": library_info, "code": code_digest(),
+                                                 # The resolved defect model: every range the
+                                                 # defects were drawn from, source defaults included.
+                                                 "defect_model": asdict(defect_model(cfg)),
                                                  "sources": [s.name for s in sources],
                                                  }, indent=2) + "\n")
     tasks = [(i, out, seed, cfg, sources, exemplars, partition) for i in range(count)]

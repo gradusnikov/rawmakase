@@ -55,6 +55,11 @@ def heal(damaged: np.ndarray, confidence: np.ndarray, tmp: Path, **repair) -> tu
             json.loads((tmp / "out" / "heal.json").read_text())["outcome"])
 
 
+# The visible damage extent: where the damaged twin differs from the clean one by more than
+# this share of the clean value (both share their noise, so the difference is the damage).
+EXTENT_RELATIVE = 0.01
+
+
 def measure(clean, damaged, healed, support, requested, refused: bool = False) -> dict:
     err = np.abs(healed.astype(np.float64) - clean)
     band = requested & ~support
@@ -67,6 +72,11 @@ def measure(clean, damaged, healed, support, requested, refused: bool = False) -
         "requested_px": int(requested.sum()), "false_px": int(false.sum()),
         "false_components": int(ndimage.label(false)[1]),
     }
+    # Damage left outside the request: the halo of a broad soft defect a tight mask misses
+    # leaves a ring there after healing.
+    extent = np.abs(damaged.astype(np.float64) - clean) > EXTENT_RELATIVE * np.abs(clean)
+    left = extent & ~requested
+    out.update(extent_px=int(extent.sum()), extent_left_px=int(left.sum()), extent_left_abs_error=float(err[left].sum()))
     # Grain preservation is measured where the repair actually wrote (true defects
     # included), against the clean twin's detrended texture there; a refused request
     # repaired nothing and takes no part. False repairs on clean film are reported apart.
@@ -113,6 +123,8 @@ def bench(samples: list[Path], pack: Path | None, runtime: Path | None, threshol
             "band_mean_abs_error": t("band_abs_error") / max(t("band_px"), 1), "band_px": t("band_px"),
             "outside_changed_px": t("outside_changed_px"), "requested_px": t("requested_px"),
             "false_px": t("false_px"), "false_components": t("false_components"),
+            "extent_px": t("extent_px"), "extent_left_share": t("extent_left_px") / max(t("extent_px"), 1),
+            "extent_left_mean_abs_error": t("extent_left_abs_error") / max(t("extent_left_px"), 1),
             "refused_samples": sum(bool(o.get("refused")) for o in outs),
             "unhealed_px": sum(o.get("unhealed_pixels", 0) for o in outs),
             "film_edge_px": sum(o.get("at_film_edge_pixels", 0) for o in outs),

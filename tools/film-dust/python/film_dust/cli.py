@@ -88,6 +88,12 @@ def data_main(argv=None):
                    "give the defect densities")
     s.add_argument("--exemplar-share", type=float, default=0.0, help="share of defects given an exemplar shape")
     s.add_argument("--zero-defect-share", type=float, help="share of samples with no defect (1: a grain-only set)")
+    s.add_argument("--soft-share", type=float, help="share of strongly out-of-focus defects")
+    s.add_argument("--broad-density", type=float,
+                   help="broad soft defects (large, strongly defocused blobs and fibres) per mm²; "
+                        "0 sets up their geometry with none, for a paired control")
+    s.add_argument("--soft-defocus-mm", type=float, nargs=2, metavar=("MIN", "MAX"),
+                   help="defocus blur range of out-of-focus defects, in mm on the film")
     s.add_argument("--size", type=int, default=512)
     s.add_argument("--grain-calibration", type=Path, help="JSON from `grain-calibrate`")
     s.add_argument("--jobs", type=int, default=1)
@@ -207,6 +213,13 @@ def data_main(argv=None):
             cfg = replace(cfg, defect_scale=tuple(a.defect_scale))
         if a.zero_defect_share is not None:
             cfg = replace(cfg, zero_defect_share=a.zero_defect_share)
+        if a.soft_share is not None:
+            cfg = replace(cfg, soft_share=a.soft_share)
+        if a.soft_defocus_mm:
+            cfg = replace(cfg, soft_defocus_mm=tuple(a.soft_defocus_mm))
+        if a.broad_density is not None:
+            cfg = replace(cfg, broad_density=a.broad_density)
+        synth.validate(cfg)
         if a.exemplars:
             cfg = replace(cfg, exemplar_library=str(a.exemplars.resolve()), exemplar_share=a.exemplar_share)
         elif a.exemplar_share:

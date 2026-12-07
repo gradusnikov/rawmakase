@@ -60,6 +60,35 @@ class DefectModel:
     long_hair_mm: tuple = (0.5, 2.5)
     # The largest exemplar's extent (its diagonal) in source pixels, for the placement reach.
     max_exemplar_px: float = 0.0
+    # Broad soft defects: a separate population of large, strongly defocused blobs and
+    # fibres (what camera-digitized negatives show, cause unestablished: holder glass,
+    # base-side dust...). Sizes are effective projected sizes on the film. Its own density
+    # per mm² and its own random streams; None leaves it out entirely (and every earlier
+    # set reproducible), 0 configures its geometry (canvas, reach) with no defects, so a
+    # control set pairs pixel for pixel with a set that has them.
+    broad_density: float | None = None
+    broad_fibre_share: float = 0.35
+    broad_diameter_mm: tuple = (0.3, 1.2)       # blobs, log-uniform
+    broad_fibre_width_mm: tuple = (0.1, 0.4)    # fibres, log-uniform
+    broad_fibre_length_mm: tuple = (0.5, 3.0)
+    broad_defocus_mm: tuple = (0.06, 0.25)
+    # The blur sigma drawn is at most size / this ratio: a blob keeps a dark core only
+    # while its diameter is several sigmas (central attenuation 1 - exp(-d²/8σ²)).
+    broad_min_size_ratio: float = 2.5
+    broad_opacity: tuple = (0.8, 1.0)
+
+
+def max_defocus_mm(model: DefectModel) -> float:
+    """The strongest defocus `model` can draw, sharp, soft or broad."""
+    broad = model.broad_defocus_mm[1] if model.broad_density is not None else 0.0
+    return max(model.sharp_defocus_mm[1], model.soft_defocus_mm[1], broad)
+
+
+def broad_extent_mm(model: DefectModel) -> float:
+    """Half the largest broad defect plus its blur's reach (4 sigma: it is padded so)."""
+    if model.broad_density is None:
+        return 0.0
+    return max(model.broad_diameter_mm[1], model.broad_fibre_length_mm[1]) / 2 + 4 * model.broad_defocus_mm[1]
 
 
 def density_prior(library: Path, partition: str = "train") -> tuple[list, dict]:
@@ -107,6 +136,27 @@ def layout(rng: np.random.Generator, canvas: int, px_per_mm: float, model: Defec
                         "opacity": float(rng.uniform(*model.opacity)), "defocus_px": float(defocus), "soft": bool(soft),
                         "scale_jitter": float(rng.uniform(*model.scale_jitter)),
                         "angle": float(rng.uniform(0, 2 * np.pi)), "flip": bool(rng.random() < 0.5)})
+    return out
+
+
+def broad_layout(rng: np.random.Generator, canvas: int, px_per_mm: float, model: DefectModel) -> list[dict]:
+    """The broad soft defects of one sample (`DefectModel.broad_density`), from their own
+    stream: size and blur drawn together so most keep a dark core."""
+    if not model.broad_density:
+        return []
+    out = []
+    for _ in range(int(rng.poisson(model.broad_density * (canvas / px_per_mm) ** 2))):
+        fibre = rng.random() < model.broad_fibre_share
+        size = float(np.exp(rng.uniform(*np.log(model.broad_fibre_width_mm if fibre else model.broad_diameter_mm))))
+        lo, hi = model.broad_defocus_mm
+        sigma = float(rng.uniform(lo, max(lo, min(hi, size / model.broad_min_size_ratio))))
+        d = {"family": "broad", "class": "Broad fibre" if fibre else "Broad blob",
+             "x": float(rng.uniform(0, canvas)), "y": float(rng.uniform(0, canvas)),
+             "opacity": float(rng.uniform(*model.broad_opacity)), "defocus_px": sigma * px_per_mm, "soft": True,
+             "size_mm": size, "angle": float(rng.uniform(0, 2 * np.pi)), "flip": False, "scale_jitter": 1.0}
+        if fibre:
+            d["length_mm"] = float(rng.uniform(*model.broad_fibre_length_mm))
+        out.append(d)
     return out
 
 
@@ -171,7 +221,16 @@ def render(defects: list[dict], canvas: int, px_per_mm: float, model: DefectMode
         rng = shape_rng_for(k)
         use_exemplar = rng.random() < model.exemplar_share and library and library.get(d["class"])
         frac = (d["y"] % 1.0, d["x"] % 1.0)
-        if use_exemplar:
+        if d["family"] == "broad":
+            from dataclasses import replace
+            if "length_mm" in d:
+                m = replace(model, hair_width_mm=(d["size_mm"], d["size_mm"]), long_hair_mm=(d["length_mm"], d["length_mm"]))
+                patch = procedural(rng, "Long hair", px_per_mm, m, 1.0, frac)
+            else:
+                r = d["size_mm"] / 2
+                patch = procedural(rng, "Dust", px_per_mm, replace(model, dust_radius_mm=(r, r)), 1.0, frac)
+            shape = {"shape": "procedural"}
+        elif use_exemplar:
             pool = library[d["class"]]
             eid, mask = pool[int(rng.integers(len(pool)))]
             scale = px_per_mm / EXEMPLAR_PX_PER_MM * d["scale_jitter"]
@@ -180,7 +239,13 @@ def render(defects: list[dict], canvas: int, px_per_mm: float, model: DefectMode
         else:
             patch = procedural(rng, d["class"], px_per_mm, model, d["scale_jitter"], frac)
             shape = {"shape": "procedural"}
-        if d["defocus_px"] > 0.05:
+        if d["family"] == "broad":
+            # Padded to the kernel's full 4-sigma reach, empty beyond: a broad halo's tail
+            # is kept whole. (Earlier families keep their 3-sigma padding, so their sets
+            # stay reproducible.)
+            pad = int(np.ceil(4 * d["defocus_px"]))
+            patch = ndimage.gaussian_filter(np.pad(patch, pad), d["defocus_px"], mode="constant", truncate=4.0)
+        elif d["defocus_px"] > 0.05:
             pad = int(np.ceil(3 * d["defocus_px"]))
             patch = ndimage.gaussian_filter(np.pad(patch, pad), d["defocus_px"])
         ph, pw = patch.shape
@@ -199,4 +264,6 @@ def reach(model: DefectModel, px_per_mm: float) -> int:
     the largest scale jitter, rotated), plus its strongest defocus. Shared by paired arms."""
     procedural = model.long_hair_mm[1] * px_per_mm * model.scale_jitter[1]
     exemplar = model.max_exemplar_px * px_per_mm / EXEMPLAR_PX_PER_MM * model.scale_jitter[1]
-    return int(np.ceil(max(procedural, exemplar) / 2 + 3 * model.soft_defocus_mm[1] * px_per_mm)) + 4
+    blur = max(model.sharp_defocus_mm[1], model.soft_defocus_mm[1])
+    ordinary = max(procedural, exemplar) / 2 + 3 * blur * px_per_mm
+    return int(np.ceil(max(ordinary, broad_extent_mm(model) * px_per_mm))) + 4
