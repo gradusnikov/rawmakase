@@ -27,6 +27,7 @@ def data_main(argv=None):
     s = sub.add_parser("inventory", help="header facts, native verdicts and grouping hints of a scan folder")
     s.add_argument("scans", type=Path)
     s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--include", nargs="*", help="only these top-level folders of SCANS")
     s = sub.add_parser("prepare", help="canonical tensors, IR analysis and registration per frame (native)")
     s.add_argument("--inventory", type=Path, required=True)
     s.add_argument("--work", type=Path, required=True)
@@ -59,11 +60,24 @@ def data_main(argv=None):
     s.add_argument("--sources", type=Path, help="folder of linear developed RAW crops (.tif/.npy)")
     s.add_argument("--exemplars", type=Path, help="folder of defect exemplar masks (.png), no scratches")
     s.add_argument("--size", type=int, default=512)
+    s.add_argument("--grain-calibration", type=Path, help="JSON from `grain-calibrate`")
+    s.add_argument("--jobs", type=int, default=1)
+    s = sub.add_parser("develop-sources", help="camera RAWs developed natively into clean linear sources")
+    s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--assign", nargs="+", required=True, metavar="FOLDER=PARTITION",
+                   help="each shoot folder and the partition all its frames go to")
+    s.add_argument("--limit", type=int, default=0, help="frames per shoot, at most (0: all)")
+    s = sub.add_parser("grain-calibrate", help="fit the generator's grain ranges to training frames of one film kind")
+    s.add_argument("--work", type=Path, required=True)
+    s.add_argument("--inventory", type=Path, required=True)
+    s.add_argument("--kind", default="silver-bw")
+    s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--frames", type=int, default=40, help="training frames measured, at most")
     a = p.parse_args(argv)
 
     if a.command == "inventory":
         from . import inventory
-        manifest = inventory.inventory(a.scans)
+        manifest = inventory.inventory(a.scans, include=a.include)
         inventory.write(manifest, a.out)
         print(json.dumps(manifest["summary"], indent=2))
     elif a.command == "prepare":
@@ -115,10 +129,63 @@ def data_main(argv=None):
         print(f"{len(result['regions'])} regions")
     elif a.command == "synthesize":
         from . import synth
-        sources = sorted(a.sources.glob("*")) if a.sources else []
+        sources = sorted(a.sources.iterdir()) if a.sources else []
         exemplars = sorted(a.exemplars.glob("*.png")) if a.exemplars else []
-        stats = synth.run(a.out, a.count, a.seed, synth.SynthConfig(size=a.size), a.partition, sources, exemplars)
+        cfg = synth.SynthConfig(size=a.size)
+        if a.grain_calibration:
+            cfg = cfg.calibrated(a.grain_calibration)
+        stats = synth.run(a.out, a.count, a.seed, cfg, a.partition, sources, exemplars, a.jobs)
         print(json.dumps(stats))
+
+    elif a.command == "develop-sources":
+        from . import native
+        a.out.mkdir(parents=True, exist_ok=True)
+        record_path = a.out / "sources.json"
+        record = json.loads(record_path.read_text()) if record_path.exists() else {}
+        seen: dict[str, str] = {}
+        for item in a.assign:
+            folder, part = item.rsplit("=", 1)
+            if part not in ("train", "validation", "test"):
+                raise SystemExit(f"{item}: the partition must be train, validation or test")
+            raws = sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in (".cr2", ".cr3", ".nef", ".arw", ".raf"))
+            if a.limit:
+                raws = raws[:a.limit]
+            shoot = Path(folder).name.replace(" ", "_")
+            for raw in raws:
+                if raw.stem in seen:
+                    # A frame copied into another shoot's folder stays with its first.
+                    print(f"{raw}: skipped, same frame as {seen[raw.stem]}")
+                    continue
+                seen[raw.stem] = str(raw)
+                name = f"{shoot}__{raw.stem}"
+                if not (a.out / name / "linear.npy").exists():
+                    try:
+                        native.run("develop-source", raw, "--out", a.out / name)
+                    except RuntimeError as e:
+                        print(f"{raw}: {e}")
+                        continue
+                record[name] = part
+        record_path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+        counts = {p: sum(v == p for v in record.values()) for p in ("train", "validation", "test")}
+        print(json.dumps(counts))
+    elif a.command == "grain-calibrate":
+        import random
+
+        from . import grainstats
+        split_doc = json.loads((a.work / "split.json").read_text())
+        manifest = json.loads(a.inventory.read_text())
+        kind = {f["id"]: f.get("film_kind") for f in manifest["frames"]}
+        frames = sorted(f for f, part in split_doc["frames"].items()
+                        if part == "train" and kind.get(f) == a.kind and (a.work / "canonical" / f / "intensity.npy").exists())
+        random.Random(0).shuffle(frames)
+        frames = frames[:a.frames]
+        if not frames:
+            raise SystemExit(f"no prepared training frames of kind {a.kind}")
+        real = grainstats.summarize(grainstats.measure_frames(a.work / "canonical", frames))
+        real["frames"] = frames
+        result = grainstats.calibrate(real)
+        grainstats.write(a.out, result)
+        print(json.dumps({k: result.get(k) for k in ("grain_amount", "grain_size", "covered", "note")}, indent=2))
 
 
 def train_main(argv=None):

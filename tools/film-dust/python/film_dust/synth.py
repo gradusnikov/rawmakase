@@ -63,7 +63,18 @@ class SynthConfig:
     coverage_positive: float = 0.25
     coverage_ignore: float = 0.02
     version: int = GENERATOR_VERSION
+    # The grain calibration the ranges came from, when they did (`grainstats`).
+    calibration: str | None = None
     extra: dict = field(default_factory=dict)
+
+    def calibrated(self, path: Path) -> "SynthConfig":
+        """These settings with the grain ranges a calibration chose."""
+        data = json.loads(Path(path).read_text())
+        if "grain_amount" not in data:
+            raise SystemExit(f"{path} chose no grain range: {data.get('note')}")
+        from dataclasses import replace
+        return replace(self, grain_amount=tuple(data["grain_amount"]), grain_size=tuple(data["grain_size"]),
+                       grain_roughness=(data["roughness"], data["roughness"]), calibration=str(path))
 
 
 def sample_rng(seed: int, index: int, stream: str, partition: str) -> np.random.Generator:
@@ -108,7 +119,26 @@ def procedural_scene(rng: np.random.Generator, size: int) -> np.ndarray:
 
 
 def load_source(path: Path, rng: np.random.Generator, size: int) -> np.ndarray:
-    """A random `size` crop of a linear source, mixed to grey with random weights."""
+    """A random `size` crop of a linear source, mixed to grey with random weights. A
+    folder is a RAW developed by `film-dust develop-source`: its `linear.npy`, with
+    crops touching clipped pixels avoided and isolated hot pixels replaced by their
+    neighbourhood's median."""
+    if path.is_dir():
+        img = np.load(path / "linear.npy", mmap_mode="r")
+        clipped = np.load(path / "clipped.npy", mmap_mode="r") if (path / "clipped.npy").exists() else None
+        h, wd = img.shape[:2]
+        if h < size or wd < size:
+            raise ValueError(f"{path} is smaller than {size}")
+        for _ in range(20):
+            y0, x0 = rng.integers(0, h - size + 1), rng.integers(0, wd - size + 1)
+            if clipped is None or not np.asarray(clipped[y0:y0 + size, x0:x0 + size]).any():
+                break
+        rgb = np.asarray(img[y0:y0 + size, x0:x0 + size], np.float64)
+        grey = rgb @ rng.dirichlet([2.0, 2.0, 2.0])
+        med = ndimage.median_filter(grey, 3)
+        hot = grey > 4 * med + 1e-4
+        grey[hot] = med[hot]
+        return np.clip(grey / max(np.percentile(grey, 99), 1e-6) * 0.8, 1e-4, None)
     if path.suffix == ".npy":
         img = np.load(path, mmap_mode="r")
     else:
@@ -286,28 +316,53 @@ def partition_of(name: str, salt: str = "film-dust") -> str:
     return "train" if v < 70 else ("validation" if v < 85 else "test")
 
 
+def source_partition(path: Path) -> str:
+    """A source's partition: the one `develop-sources` recorded for its shoot in the
+    folder's `sources.json`, else a stable hash of its name."""
+    record = path.parent / "sources.json"
+    if record.exists():
+        assigned = json.loads(record.read_text()).get(path.name)
+        if assigned:
+            return assigned
+    return partition_of(path.stem)
+
+
+def _one(args) -> dict:
+    """Generates and writes sample `i`; returns its metadata and label counts."""
+    i, out, seed, cfg, sources, exemplars, partition = args
+    s = generate(i, seed, cfg, sources, exemplars, partition)
+    np.savez_compressed(out / f"{i:06d}.npz", clean=s["clean"], damaged=s["damaged"],
+                        coverage=s["coverage"], label=s["label"])
+    n = int((s["label"] == LABEL_DEFECT).sum())
+    return {"meta": s["meta"], "defect_pixels": n, "grain_only_with_defects": int(not s["meta"]["defects"] and n > 0)}
+
+
 def run(out: Path, count: int, seed: int, cfg: SynthConfig, partition: str,
-        sources: list[Path], exemplars: list[Path]) -> dict:
+        sources: list[Path], exemplars: list[Path], jobs: int = 1) -> dict:
     """`count` samples for `partition`, using only that partition's sources and
-    exemplars, into `out/NNNNNN.npz` with `out/samples.jsonl` and `out/config.json`."""
-    sources = [s for s in sources if partition_of(s.stem) == partition]
+    exemplars, into `out/NNNNNN.npz` with `out/samples.jsonl` and `out/config.json`.
+    Each sample depends only on its index and the seed, so `jobs` processes give the
+    same files as one."""
+    sources = [s for s in sources if source_partition(s) == partition]
     exemplars = [e for e in exemplars if partition_of(e.stem, "exemplar") == partition]
     out.mkdir(parents=True, exist_ok=True)
     (out / "config.json").write_text(json.dumps({"config": asdict(cfg), "seed": seed, "partition": partition,
                                                  "sources": [s.name for s in sources],
                                                  "exemplars": [e.name for e in exemplars]}, indent=2) + "\n")
-    stats = {"defect_pixels": 0, "samples_with_defects": 0, "grain_only_with_defects": 0}
+    tasks = [(i, out, seed, cfg, sources, exemplars, partition) for i in range(count)]
+    if jobs > 1:
+        from concurrent.futures import ProcessPoolExecutor
+        with ProcessPoolExecutor(jobs) as pool:
+            results = list(pool.map(_one, tasks, chunksize=8))
+    else:
+        results = [_one(t) for t in tasks]
     with open(out / "samples.jsonl", "w") as log:
-        for i in range(count):
-            s = generate(i, seed, cfg, sources, exemplars, partition)
-            if not s["meta"]["defects"] and (s["label"] == LABEL_DEFECT).any():
-                stats["grain_only_with_defects"] += 1
-            np.savez_compressed(out / f"{i:06d}.npz", clean=s["clean"], damaged=s["damaged"],
-                                coverage=s["coverage"], label=s["label"])
-            log.write(json.dumps(s["meta"]) + "\n")
-            n = int((s["label"] == LABEL_DEFECT).sum())
-            stats["defect_pixels"] += n
-            stats["samples_with_defects"] += int(n > 0)
+        for r in results:
+            log.write(json.dumps(r["meta"]) + "\n")
+    stats = {"defect_pixels": sum(r["defect_pixels"] for r in results),
+             "samples_with_defects": sum(r["defect_pixels"] > 0 for r in results),
+             "grain_only_with_defects": sum(r["grain_only_with_defects"] for r in results),
+             "sources": len(sources)}
     if stats["grain_only_with_defects"]:
         raise SystemExit(f"{stats['grain_only_with_defects']} grain-only samples have defect labels")
     return stats

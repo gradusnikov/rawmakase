@@ -34,7 +34,7 @@ def groups(manifest: dict, overrides: dict[str, str] | None = None) -> dict[str,
 
     by_key: dict[str, str] = {}
     for f in frames:
-        key = overrides.get(f["id"], f.get("session", "unknown"))
+        key = overrides.get(f["id"], f.get("roll") or f.get("session", "unknown"))
         if key in by_key:
             union(f["id"], by_key[key])
         else:
@@ -47,6 +47,19 @@ def groups(manifest: dict, overrides: dict[str, str] | None = None) -> dict[str,
         out.setdefault(find(f["id"]), []).append(f["id"])
     # Name each merged group after its sorted members' first id, for stable output.
     return {f"group-{sorted(v)[0]}": sorted(v) for v in out.values()}
+
+
+def assign_by_kind(grouped: dict[str, list[str]], kinds: dict[str, str], seed: int) -> tuple[dict[str, str], list[str]]:
+    """[`assign`] within each film kind separately, so every kind with enough groups has
+    its own held-out validation and test groups (a colour session can't take the
+    test set from the silver rolls, nor the reverse)."""
+    out, reasons = {}, []
+    for kind in sorted(set(kinds.values())):
+        part = {g: ids for g, ids in grouped.items() if kinds[g] == kind}
+        assigned, why = assign(part, seed)
+        out.update(assigned)
+        reasons += [f"[{kind}] {r}" for r in why]
+    return out, reasons
 
 
 def assign(grouped: dict[str, list[str]], seed: int) -> tuple[dict[str, str], list[str]]:
@@ -89,11 +102,22 @@ def make(manifest: dict, out: Path, seed: int, overrides: dict[str, str] | None 
             raise SystemExit(f"{out} exists: a split is made once. Pass --force to replace it (the old one is kept).")
         out.rename(out.with_suffix(f".replaced-{dt.datetime.now():%Y%m%d%H%M%S}.json"))
     grouped = groups(manifest, overrides)
-    assignment, reasons = assign(grouped, seed)
+    kind_of = {f["id"]: f.get("film_kind", "unknown") for f in manifest["frames"]}
+    kinds = {}
+    for g, ids in grouped.items():
+        found = sorted({kind_of.get(i, "unknown") for i in ids})
+        kinds[g] = found[0] if len(found) == 1 else "mixed:" + "+".join(found)
+    assignment, reasons = assign_by_kind(grouped, kinds, seed)
     frames = {fid: assignment[g] for g, ids in grouped.items() for fid in ids}
     counts = {k: sum(1 for v in frames.values() if v == k) for k in TARGETS}
     group_counts = {k: sum(1 for v in assignment.values() if v == k) for k in TARGETS}
     exploratory = group_counts["validation"] == 0 or group_counts["test"] == 0 or len(grouped) < 3
+    by_kind = {}
+    for kind in sorted(set(kinds.values())):
+        gs = [g for g in grouped if kinds[g] == kind]
+        by_kind[kind] = {s: {"groups": sum(assignment[g] == s for g in gs),
+                             "frames": sum(len(grouped[g]) for g in gs if assignment[g] == s)} for s in TARGETS}
+        by_kind[kind]["exploratory"] = by_kind[kind]["validation"]["groups"] == 0 or by_kind[kind]["test"]["groups"] == 0
     result = {
         "created": dt.datetime.now().isoformat(timespec="seconds"),
         "seed": seed,
@@ -101,10 +125,11 @@ def make(manifest: dict, out: Path, seed: int, overrides: dict[str, str] | None 
         "counts": counts,
         "group_counts": group_counts,
         "exploratory": exploratory,
-        "groups": {g: {"split": assignment[g], "frames": ids} for g, ids in sorted(grouped.items())},
+        "by_kind": by_kind,
+        "groups": {g: {"split": assignment[g], "kind": kinds[g], "frames": ids} for g, ids in sorted(grouped.items())},
         "frames": dict(sorted(frames.items())),
         "reasons": reasons,
-        "dependence": "groups are acquisition sessions (date and film) with suspected rescans merged; "
+        "dependence": "groups are roll folders (else acquisition sessions: date and film) with suspected rescans merged; "
                       "frames of one roll scanned on different days are only kept together if groups.json says so",
     }
     out.parent.mkdir(parents=True, exist_ok=True)

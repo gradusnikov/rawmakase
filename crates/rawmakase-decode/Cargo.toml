@@ -23,6 +23,9 @@ rawmakase-interop = { path = "../rawmakase-interop", version = "0.1.0" }
 rawmakase-model = { path = "../rawmakase-model", version = "0.1.0" }
 # RAWmakase's own RAW decoders, reached through the raw adapter (raw::own).
 rawmakase-raw = { path = "../rawmakase-raw", version = "0.1.0" }
+# A SilverFast DNG's raw directory, read for film dust detection's scanner samples
+# (`raster::scanner`).
+rawmakase-tiff = { path = "../rawmakase-tiff", version = "0.1.0" }
 anyhow.workspace = true
 # Adobe's gain-map XMP (`raster::gain_map`).
 roxmltree.workspace = true

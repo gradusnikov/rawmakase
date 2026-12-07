@@ -8,9 +8,17 @@ the same healing Infrared Dust Removal uses. Colour scans with infrared are the 
 of supervision and a proxy validation domain; the goal is monochrome film.
 
 Status: the native contract, inference, repair adapter and the offline data,
-labelling, synthesis, training, export and evaluation tools exist. No model is
-trained, no annotation exists, no benchmark has been run, and nothing is in the app
-yet. Traditional silver B&W effectiveness is **unverified**.
+labelling, synthesis, training, export and evaluation tools exist. Nothing is in the
+app yet. Traditional silver B&W effectiveness stays **unverified** until the
+validation and test regions of the B&W rolls are annotated and scored.
+
+## Data at hand
+
+| Collection | Frames | Groups | Use |
+|---|---|---|---|
+| Kodak Gold 200, SilverFast HDRi TIFF with infrared | 46 (one folder, still growing) | 1 | IR supervision (training only); no independent colour proxy evaluation |
+| Ilford HP5 Plus (traditional silver B&W), SilverFast 16-bit LinearRaw DNG, no infrared | 351 | 10 rolls (one folder each) | 6 rolls training (grain calibration), 2 validation, 2 test: real target-domain evaluation once annotated |
+| Canon EOS 77D CR2 photographs | 266 developed | 6 shoots | clean scene sources for synthesis, split by shoot (200 train, 57 validation, 9 test) |
 
 ## Where things are
 
@@ -35,7 +43,10 @@ Frozen from the Plustek OpticFilm 8300i / SilverFast 9.2.9 HDRi scans
 (`scanner-intensity-transmission` version 1, `film-dust-native 1`):
 
 - **File.** A TIFF whose first page is 16-bit integer RGB or grayscale, no ICC
-  profile, `Software` SilverFast, and whose XMP declares linear samples
+  profile, or a SilverFast DNG whose raw SubIFD is uncompressed 16-bit `LinearRaw`
+  (one or three samples) with nothing that rescales or crops it (no black or white
+  level, linearization table, active area or default crop); either with `Software`
+  SilverFast and an XMP that declares linear samples
   (`HDRScan="Yes"`, `Gamma="1"`, `GammaMakernotes` 1 when given) and a negative
   (`Negative="Yes"`). Anything else is refused with the reason; nothing is read as
   linear by assumption. The infrared page is SilverFast's HDRi page
@@ -145,6 +156,22 @@ Frames whose plane is refused, whose registration can't be measured or exceeds
 4 pixels are unusable: no label file, never an all-clean target. `--sheets` writes
 crops (visible positive grey beside infrared attenuation) of the components a
 reviewer should classify. Only training frames are labelled from infrared.
+
+### Clean sources and grain calibration
+
+`film-dust-data develop-sources --assign FOLDER=PARTITION ...` develops camera RAWs
+natively (`film-dust develop-source`: half size, each pixel a 2 × 2 mosaic block, white
+balance divided out) into linear sources named `<shoot>__<frame>`, assigns each shoot
+to one partition explicitly (recorded in `sources.json`), and keeps a frame copied
+into another shoot's folder with its first. The generator avoids crops touching
+clipped pixels and replaces isolated hot pixels.
+
+`film-dust-data grain-calibrate` measures flat 64-pixel blocks of training-partition
+frames of one film kind (residual deviation in log transmission and its lag-1
+autocorrelation) and picks the generator's grain Amount and Size ranges whose
+statistics cover the measured 5th–95th percentiles with a 25% margin. On one HP5 Plus
+frame the residual deviation was 0.047–0.094 and the autocorrelation 0.58–0.67, which
+the renderer's grain reaches around Amount 0.3–0.6, Size 0.2.
 
 ### Synthetic pairs
 

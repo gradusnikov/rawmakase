@@ -122,6 +122,15 @@ enum Command {
         #[command(flatten)]
         runtime: RuntimeArgs,
     },
+    /// Develops a camera RAW into a clean linear source for synthetic film: camera
+    /// RGB at half size (each pixel a 2 × 2 block of the mosaic, which averages
+    /// sensor noise and leaves no demosaic artifacts), white balance divided out,
+    /// as float32 H×W×3, with the clipped pixels as uint8 H×W.
+    DevelopSource {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Adds the renderer's grain to a float32 H×W image in the sRGB-curve encoding.
     Grain {
         #[arg(long)]
@@ -230,6 +239,7 @@ fn run(cli: Cli) -> Result<()> {
             tiled,
             runtime,
         } => run_tensor(&model, &input, &out, tiled, &runtime),
+        Command::DevelopSource { input, out } => develop_source(&input, &out),
         Command::Grain {
             input,
             out,
@@ -677,4 +687,27 @@ fn grain(
         },
     );
     npy::write(out, &[h, w], &data)
+}
+
+fn develop_source(input: &Path, out: &Path) -> Result<()> {
+    let lenses = rawmakase_decode::photo::LensProfiles::in_dirs(Vec::new());
+    let raw = rawmakase_decode::photo::open(input, &lenses)?;
+    let frame = raw.develop_frame_half(Cancel::NEVER)?;
+    std::fs::create_dir_all(out)?;
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let flat: Vec<f32> = frame.pixels.iter().flatten().copied().collect();
+    npy::write(&out.join("linear.npy"), &[h, w, 3], &flat)?;
+    let clipped: Vec<u8> = frame.clipped.iter().map(|c| u8::from(*c)).collect();
+    npy::write(&out.join("clipped.npy"), &[h, w], &clipped)?;
+    write_json(
+        &out.join("meta.json"),
+        &json!({
+            "input": input,
+            "width": w,
+            "height": h,
+            "saturation": frame.saturation,
+            "space": "camera RGB, black-subtracted, white balance divided out, 1 = sensor white level, half size",
+            "clipped_pixels": clipped.iter().filter(|c| **c != 0).count(),
+        }),
+    )
 }

@@ -4221,6 +4221,7 @@ dependencies = [
  "rawmakase-interop",
  "rawmakase-model",
  "rawmakase-raw",
+ "rawmakase-tiff",
  "rayon",
  "roxmltree 0.21.2",
  "serde",

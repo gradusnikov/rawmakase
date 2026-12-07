@@ -133,8 +133,37 @@ def frame_id(root: Path, path: Path) -> str:
     return path.relative_to(root).with_suffix("").as_posix()
 
 
-def inventory(root: Path, duplicate_bits: int = 12, use_native: bool = True) -> dict:
-    files = sorted(p for p in root.rglob("*") if p.suffix.lower() in (".tif", ".tiff") and p.is_file())
+SCAN_SUFFIXES = (".tif", ".tiff", ".dng")
+# Film stocks by kind. Traditional silver B&W is the target domain; chromogenic
+# B&W (dye clouds, infrared-transparent) is not evidence for it.
+SILVER_BW = ("hp5", "fp4", "delta", "pan f", "kentmere", "tri-x", "t-max", "tmax", "plus-x", "acros", "fomapan",
+             "rollei rpx", "ortho", "double-x", "neopan", "apx")
+CHROMOGENIC_BW = ("xp2", "bw400cn", "chromogenic")
+
+
+def film_kind(lsi_facts: dict) -> str:
+    name = " ".join(lsi_facts.get(k, "") for k in ("FilmVendor", "FilmBrand", "FilmType")).lower()
+    if any(s in name for s in CHROMOGENIC_BW):
+        return "chromogenic-bw"
+    if any(s in name for s in SILVER_BW):
+        return "silver-bw"
+    if name.strip():
+        return "color"
+    return "unknown"
+
+
+def roll_of(frame_id: str) -> str | None:
+    """The folder a frame sits in under the collection's root, taken as its roll: one
+    roll (or scanning session) per folder."""
+    parts = frame_id.split("/")
+    return parts[0] if len(parts) > 1 else None
+
+
+def inventory(root: Path, duplicate_bits: int = 12, use_native: bool = True,
+              include: list[str] | None = None) -> dict:
+    """Every scan (TIFF or DNG) under `root`, or under its top-level folders `include`."""
+    files = sorted(p for p in root.rglob("*") if p.suffix.lower() in SCAN_SUFFIXES and p.is_file()
+                   and (not include or p.relative_to(root).parts[0] in include))
     ids: dict[str, Path] = {}
     for path in files:
         fid = frame_id(root, path)
@@ -158,6 +187,8 @@ def inventory(root: Path, duplicate_bits: int = 12, use_native: bool = True) -> 
         if path in verdicts:
             entry["native"] = verdicts[path]
         entry["session"] = session_key(entry)
+        entry["roll"] = roll_of(entry["id"])
+        entry["film_kind"] = film_kind(entry["header"]["lsi"])
         h = entry["header"]
         film = h["lsi"]
         entry["polarity"] = {"Yes": "negative", "No": "positive"}.get(film.get("Negative"), "unknown")
@@ -184,7 +215,9 @@ def inventory(root: Path, duplicate_bits: int = 12, use_native: bool = True) -> 
             "with_infrared": sum(bool(e.get("usable_infrared")) for e in entries),
             "linear_declared": sum(bool(e.get("linear_declared")) for e in entries),
             "dpis": sorted({e["header"]["dpi"] for e in entries if e.get("header") and e["header"]["dpi"]}),
-            "traditional_bw": "unknown: no frame is recorded as traditional silver B&W; set `film_kind` per group",
+            "film_kinds": {k: sum(e.get("film_kind") == k for e in entries)
+                           for k in sorted({e.get("film_kind") for e in entries if e.get("film_kind")})},
+            "rolls": sorted({e["roll"] for e in entries if e.get("roll")}),
         },
         "frames": entries,
     }

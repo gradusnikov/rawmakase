@@ -497,3 +497,141 @@ fn an_undeclared_scan_is_refused_by_the_scanner_reader() {
         );
     }
 }
+
+/// A little-endian DNG as SilverFast writes its RAW scans: a reduced first
+/// directory with the file's tags and a SubIFD holding `samples` (`channels` per
+/// pixel) as uncompressed 16-bit LinearRaw, with `extra` (tag, value) SHORTs on it.
+fn dng(
+    width: u32,
+    height: u32,
+    channels: u16,
+    samples: &[u16],
+    xmp: &str,
+    extra: &[(u16, u16)],
+    orientation: u16,
+) -> (tempfile::TempDir, PathBuf) {
+    struct Ifd(Vec<(u16, u16, u32, Vec<u8>)>);
+    impl Ifd {
+        fn short(&mut self, tag: u16, v: &[u16]) {
+            let b = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            self.0.push((tag, 3, v.len() as u32, b));
+        }
+        fn long(&mut self, tag: u16, v: &[u32]) {
+            let b = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            self.0.push((tag, 4, v.len() as u32, b));
+        }
+        fn bytes(&mut self, tag: u16, kind: u16, v: &[u8]) {
+            self.0.push((tag, kind, v.len() as u32, v.to_vec()));
+        }
+        /// The directory at `at`, its overflow values after it; returns the bytes.
+        fn write(mut self, at: u32) -> Vec<u8> {
+            self.0.sort_by_key(|e| e.0);
+            let table = 2 + 12 * self.0.len() as u32 + 4;
+            let mut out = (self.0.len() as u16).to_le_bytes().to_vec();
+            let mut extra = Vec::new();
+            for (tag, kind, count, value) in &self.0 {
+                out.extend(tag.to_le_bytes());
+                out.extend(kind.to_le_bytes());
+                out.extend(count.to_le_bytes());
+                if value.len() <= 4 {
+                    let mut v = value.clone();
+                    v.resize(4, 0);
+                    out.extend(v);
+                } else {
+                    out.extend((at + table + extra.len() as u32).to_le_bytes());
+                    extra.extend(value);
+                    if extra.len() % 2 == 1 {
+                        extra.push(0);
+                    }
+                }
+            }
+            out.extend(0u32.to_le_bytes());
+            out.extend(extra);
+            out
+        }
+    }
+    let data: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let data_at = 8u32;
+    let raw_at = data_at + data.len() as u32 + 64;
+    let mut raw = Ifd(Vec::new());
+    raw.long(254, &[0]);
+    raw.long(256, &[width]);
+    raw.long(257, &[height]);
+    raw.short(258, &vec![16; channels as usize]);
+    raw.short(259, &[1]);
+    raw.short(262, &[34892]);
+    raw.short(277, &[channels]);
+    raw.short(284, &[1]);
+    raw.long(273, &[data_at]);
+    raw.long(279, &[data.len() as u32]);
+    for (tag, v) in extra {
+        raw.short(*tag, &[*v]);
+    }
+    let raw_bytes = raw.write(raw_at);
+    let first_at = raw_at + raw_bytes.len() as u32 + 64;
+    let mut first = Ifd(Vec::new());
+    first.long(254, &[1]);
+    first.long(256, &[1]);
+    first.long(257, &[1]);
+    first.short(258, &[16]);
+    first.short(259, &[1]);
+    first.short(262, &[1]);
+    first.short(277, &[1]);
+    // The 1 × 1 preview's sample: the raw image's first, which is as good as any.
+    first.long(273, &[data_at]);
+    first.long(279, &[2]);
+    first.short(274, &[orientation]);
+    first.bytes(305, 2, b"SilverFast 9.2.9\0");
+    first.long(330, &[raw_at]);
+    first.bytes(700, 7, xmp.as_bytes());
+    first.bytes(50706, 1, &[1, 4, 0, 0]);
+    let first_bytes = first.write(first_at);
+    let mut file = b"II*\0".to_vec();
+    file.extend(first_at.to_le_bytes());
+    file.extend(&data);
+    file.resize(raw_at as usize, 0);
+    file.extend(raw_bytes);
+    file.resize(first_at as usize, 0);
+    file.extend(first_bytes);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scan.dng");
+    std::fs::write(&path, file).unwrap();
+    (dir, path)
+}
+
+/// A SilverFast RAW scan of black-and-white film reads as its raw directory's own
+/// samples, turned by the file's orientation.
+#[test]
+fn a_silverfast_dng_reads_as_its_raw_samples() {
+    let samples: Vec<u16> = (0..12).map(|i| 1000 * i + 7).collect();
+    let marked = xmp(MARKED, "");
+    let (_dir, path) = dng(4, 3, 1, &samples, &marked, &[], 1);
+    let scan = crate::raster::scanner::read(&path, Cancel::NEVER).unwrap();
+    assert_eq!((scan.width, scan.height, scan.channels), (4, 3, 1));
+    assert_eq!(scan.samples, samples);
+    assert_eq!(scan.negative, Some(true));
+    // Turned a quarter clockwise (orientation 6): the first column, bottom up,
+    // becomes the first row.
+    let (_dir, path) = dng(4, 3, 1, &samples, &marked, &[], 6);
+    let scan = crate::raster::scanner::read(&path, Cancel::NEVER).unwrap();
+    assert_eq!((scan.width, scan.height), (3, 4));
+    assert_eq!(scan.samples[..3], [samples[8], samples[4], samples[0]]);
+}
+
+/// A DNG whose samples something rescales or crops, or that isn't declared linear,
+/// is refused.
+#[test]
+fn a_rescaled_or_undeclared_dng_is_refused() {
+    let samples = vec![500u16; 12];
+    let marked = xmp(MARKED, "");
+    for extra in [[(50717u16, 4095u16)], [(50714, 64)], [(50829, 0)]] {
+        let (_dir, path) = dng(4, 3, 1, &samples, &marked, &extra, 1);
+        assert!(
+            crate::raster::scanner::read(&path, Cancel::NEVER).is_err(),
+            "{extra:?}"
+        );
+    }
+    let gamma = xmp(r#"Silverfast:HDRScan="Yes" Silverfast:Gamma="2.2""#, "");
+    let (_dir, path) = dng(4, 3, 1, &samples, &gamma, &[], 1);
+    assert!(crate::raster::scanner::read(&path, Cancel::NEVER).is_err());
+}
