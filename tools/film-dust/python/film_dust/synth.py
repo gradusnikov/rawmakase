@@ -370,6 +370,7 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
              partition: str) -> dict:
     """Sample `index`. `exemplars` is this partition's exemplar library by class
     (`exemplars.load_library`), or None for procedural shapes only."""
+    validate(cfg)  # here, before any cache: a cached model must not skip the check
     halo = context_margin(cfg)
     canvas = cfg.size + 2 * halo
     scene_rng = sample_rng(seed, index, "scene", partition)

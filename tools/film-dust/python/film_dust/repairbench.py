@@ -6,7 +6,9 @@ For each sample, three conditions:
 
 - **none**: the damaged sample as it is (the floor every repair must beat);
 - **oracle**: the mask is the true damage support, all synthetic coverage above the ignore
-  level, weak damage included: it measures the healer alone;
+  level (2%), weak damage included: it measures the healer alone on the support;
+- **extent**: the mask is the visible damage extent (the twins differing by more than
+  `EXTENT_RELATIVE`): the healer given a broad defect's whole halo;
 - **predicted**: a model pack's confidence (`film-dust run-tensor --tiled`): detector and
   healer together.
 
@@ -15,7 +17,9 @@ Measured against the clean twin, in the samples' own scanner-linear values:
 - inside the true support (every defect, missed, refused or unhealed ones included);
 - in the requested repair band (the requested mask outside the support);
 - outside the requested mask, where nothing may change (a check, expected 0);
-- false repairs: requested pixels and components on clean film (no damage within 3 px);
+- false repairs: requested pixels and components on clean film (no support within 3 px
+  and outside the visible damage extent);
+- damage extent left: visible damage outside the requested mask, and its residual error;
 - grain: the detrended residual's deviation in repaired clean-reference pixels, healed
   against clean (1 means the healed texture is as grainy as the film around it).
 
@@ -63,7 +67,11 @@ EXTENT_RELATIVE = 0.01
 def measure(clean, damaged, healed, support, requested, refused: bool = False) -> dict:
     err = np.abs(healed.astype(np.float64) - clean)
     band = requested & ~support
-    near = ndimage.binary_dilation(support, iterations=3)
+    # Visible damage: where the twins differ by more than EXTENT_RELATIVE of the clean
+    # value (they share their noise, so the difference is the damage alone). A repair
+    # there is not a false repair, however far it lies from the support.
+    extent = np.abs(damaged.astype(np.float64) - clean) > EXTENT_RELATIVE * np.abs(clean)
+    near = ndimage.binary_dilation(support, iterations=3) | extent
     false = requested & ~near
     out = {
         "support_px": int(support.sum()), "support_abs_error": float(err[support].sum()),
@@ -74,7 +82,6 @@ def measure(clean, damaged, healed, support, requested, refused: bool = False) -
     }
     # Damage left outside the request: the halo of a broad soft defect a tight mask misses
     # leaves a ring there after healing.
-    extent = np.abs(damaged.astype(np.float64) - clean) > EXTENT_RELATIVE * np.abs(clean)
     left = extent & ~requested
     out.update(extent_px=int(extent.sum()), extent_left_px=int(left.sum()), extent_left_abs_error=float(err[left].sum()))
     # Grain preservation is measured where the repair actually wrote (true defects
@@ -92,7 +99,7 @@ def measure(clean, damaged, healed, support, requested, refused: bool = False) -
 def bench(samples: list[Path], pack: Path | None, runtime: Path | None, threshold: float = 0.5,
           dilation: int = 2, max_coverage: float = 0.02) -> dict:
     rows = []
-    conditions = ["none", "oracle"] + (["predicted"] if pack else [])
+    conditions = ["none", "oracle", "extent"] + (["predicted"] if pack else [])
     with tempfile.TemporaryDirectory() as t:
         tmp = Path(t)
         for path in samples:
@@ -104,6 +111,11 @@ def bench(samples: list[Path], pack: Path | None, runtime: Path | None, threshol
             healed, req, outcome = heal(damaged, support.astype(np.float32), tmp, threshold=0.5, dilation=dilation,
                                         max_coverage=max_coverage)
             row["oracle"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False)),
+                             "outcome": outcome}
+            extent = np.abs(damaged.astype(np.float64) - clean) > EXTENT_RELATIVE * np.abs(clean)
+            healed, req, outcome = heal(damaged, extent.astype(np.float32), tmp, threshold=0.5, dilation=dilation,
+                                        max_coverage=max_coverage)
+            row["extent"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False)),
                              "outcome": outcome}
             if pack:
                 conf = native.run_tensor(pack, damaged, tiled=True, runtime=runtime)

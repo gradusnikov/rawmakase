@@ -84,11 +84,59 @@ def max_defocus_mm(model: DefectModel) -> float:
     return max(model.sharp_defocus_mm[1], model.soft_defocus_mm[1], broad)
 
 
+# A broad blob's outline wobbles up to this factor of its radius (`broad_blob`).
+BROAD_WOBBLE = 1.75
+
+
 def broad_extent_mm(model: DefectModel) -> float:
-    """Half the largest broad defect plus its blur's reach (4 sigma: it is padded so)."""
+    """How far a broad defect reaches from its centre: half the largest shape (a blob's
+    wobbled outline, or a fibre's half length, its bend bounded by `broad_fibre`, plus
+    half its width), plus its blur's reach (4 sigma: it is padded so)."""
     if model.broad_density is None:
         return 0.0
-    return max(model.broad_diameter_mm[1], model.broad_fibre_length_mm[1]) / 2 + 4 * model.broad_defocus_mm[1]
+    blob = model.broad_diameter_mm[1] / 2 * BROAD_WOBBLE
+    fibre = model.broad_fibre_length_mm[1] / 2 + model.broad_fibre_width_mm[1] / 2
+    return max(blob, fibre) + 4 * model.broad_defocus_mm[1]
+
+
+def _patch_size(half: float) -> int:
+    """An even patch side holding everything within `half` pixels of its centre, plus
+    room for the subpixel offset and the area averaging."""
+    n = int(np.ceil(2 * half)) + 8
+    return n + n % 2
+
+
+def broad_blob(rng: np.random.Generator, radius: float, frac: tuple[float, float]) -> np.ndarray:
+    """A broad blob of `radius` pixels: the dust blob's wobbled outline, in a patch
+    sized for the whole outline (centre at the patch's centre plus `frac`)."""
+    n = _patch_size(radius * BROAD_WOBBLE)
+    yy, xx = np.mgrid[0:n * SUPER, 0:n * SUPER] / SUPER - (n / 2 + np.array(frac)[:, None, None])
+    ang = np.arctan2(yy, xx)
+    wobble = 1 + sum(rng.uniform(-0.25, 0.25) * np.cos(k * ang + rng.uniform(0, 6.3)) for k in (2, 3, 5))
+    big = (np.hypot(yy, xx) / max(radius, 1e-6) < wobble).astype(np.float64)
+    return big.reshape(n, SUPER, n, SUPER).mean((1, 3))
+
+
+def broad_fibre(rng: np.random.Generator, length: float, width: float, frac: tuple[float, float]) -> np.ndarray:
+    """A broad fibre: a bezier strand `length` pixels between its ends, `width` wide. Its
+    control point lies within half the length of the centre, so the whole curve (inside
+    the hull of its ends and control point) is within half the length of it; the patch
+    holds that and half the width."""
+    n = _patch_size(length / 2 + width / 2)
+    p0 = np.array([n / 2, n / 2]) + np.array(frac)
+    d = rng.normal(size=2)
+    d /= np.linalg.norm(d) + 1e-9
+    a, b = p0 - d * length / 2, p0 + d * length / 2
+    bend = rng.normal(scale=length * 0.25, size=2)
+    bend *= min(1.0, length / 2 / max(np.linalg.norm(bend), 1e-9))
+    mid = p0 + bend
+    t = np.linspace(0, 1, max(int(length * SUPER * 2), 8))[:, None]
+    pts = ((1 - t) ** 2 * a + 2 * (1 - t) * t * mid + t ** 2 * b) * SUPER
+    grid = np.zeros((n * SUPER, n * SUPER), bool)
+    ij = np.round(pts).astype(int)
+    grid[ij[:, 0], ij[:, 1]] = True
+    big = (ndimage.distance_transform_edt(~grid) <= width * SUPER / 2).astype(np.float64)
+    return big.reshape(n, SUPER, n, SUPER).mean((1, 3))
 
 
 def density_prior(library: Path, partition: str = "train") -> tuple[list, dict]:
@@ -222,13 +270,10 @@ def render(defects: list[dict], canvas: int, px_per_mm: float, model: DefectMode
         use_exemplar = rng.random() < model.exemplar_share and library and library.get(d["class"])
         frac = (d["y"] % 1.0, d["x"] % 1.0)
         if d["family"] == "broad":
-            from dataclasses import replace
             if "length_mm" in d:
-                m = replace(model, hair_width_mm=(d["size_mm"], d["size_mm"]), long_hair_mm=(d["length_mm"], d["length_mm"]))
-                patch = procedural(rng, "Long hair", px_per_mm, m, 1.0, frac)
+                patch = broad_fibre(rng, d["length_mm"] * px_per_mm, d["size_mm"] * px_per_mm, frac)
             else:
-                r = d["size_mm"] / 2
-                patch = procedural(rng, "Dust", px_per_mm, replace(model, dust_radius_mm=(r, r)), 1.0, frac)
+                patch = broad_blob(rng, d["size_mm"] / 2 * px_per_mm, frac)
             shape = {"shape": "procedural"}
         elif use_exemplar:
             pool = library[d["class"]]

@@ -1,4 +1,5 @@
 """FILM-AA exemplar extraction and the generator-3 defect model."""
+import pytest
 import json
 
 import numpy as np
@@ -191,3 +192,21 @@ def test_broad_defects_keep_a_dark_core_and_need_their_own_density():
 def test_max_defocus_counts_sharp_blur_too():
     m = defects.DefectModel(soft_defocus_mm=(0.0, 0.0))
     assert defects.max_defocus_mm(m) == m.sharp_defocus_mm[1]
+
+
+@pytest.mark.parametrize("length_mm,width_mm,seed", [(0.5, 0.4, 0), (0.5, 0.4, 1), (3.0, 0.4, 2), (1.0, 0.1, 3)])
+def test_broad_fibres_fit_their_patch(length_mm, width_mm, seed):
+    px = 50.0
+    for s in range(seed, seed + 20):
+        patch = defects.broad_fibre(np.random.default_rng(s), length_mm * px, width_mm * px, (0.3, 0.7))
+        assert patch[0].max() == 0 and patch[-1].max() == 0 and patch[:, 0].max() == 0 and patch[:, -1].max() == 0
+        # and within the reach's bound of the centre
+        ys, xs = np.nonzero(patch)
+        c = patch.shape[0] / 2
+        assert np.hypot(ys + 0.5 - c, xs + 0.5 - c).max() <= (length_mm / 2 + width_mm / 2) * px + 2
+
+
+def test_broad_blobs_fit_their_patch():
+    for s in range(30):
+        patch = defects.broad_blob(np.random.default_rng(s), 0.6 * 50, (0.5, 0.5))
+        assert patch[0].max() == 0 and patch[-1].max() == 0 and patch[:, 0].max() == 0 and patch[:, -1].max() == 0

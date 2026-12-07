@@ -584,3 +584,24 @@ def test_damage_left_outside_a_tight_request_is_measured():
     m = repairbench.measure(clean, damaged, healed, support, support)
     assert m["extent_px"] == 400 and m["extent_left_px"] == 364
     assert abs(m["extent_left_abs_error"] / 364 - 0.05) < 1e-9
+
+
+def test_a_perfect_halo_repair_is_not_a_false_repair():
+    from film_dust import defects, repairbench
+    m = defects.DefectModel(broad_density=0.0)
+    blob = {"family": "broad", "class": "Broad blob", "x": 128.0, "y": 128.0, "opacity": 0.9, "defocus_px": 0.25 * 60,
+            "size_mm": 0.8, "angle": 0.0, "flip": False, "scale_jitter": 1.0, "soft": True}
+    a, _ = defects.render([blob], 256, 60.0, m, None, lambda k: np.random.default_rng(0))
+    clean = np.full(a.shape, 0.5)
+    damaged = clean * (1 - a)
+    r = repairbench.measure(clean, damaged, clean, a > 0.02, a > 0.01)
+    assert r["extent_left_px"] == 0 and r["false_px"] == 0 and r["false_components"] == 0
+
+
+def test_generation_validates_even_with_a_warm_model_cache():
+    from dataclasses import replace
+    base = synth.SynthConfig(size=96, zero_defect_share=0)
+    synth.defect_model(base)
+    for bad in (replace(base, zero_defect_share=-0.1), replace(base, zero_grain_share=float("nan"))):
+        with pytest.raises(SystemExit):
+            synth.generate(0, 0, bad, [], None, "train")
