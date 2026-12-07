@@ -21,42 +21,6 @@ from dataclasses import fields
 from pathlib import Path
 
 
-def adoptable(frame: dict, can: Path, ir: Path, reg: Path, wanted: dict) -> bool:
-    """Whether outputs prepared before stamps existed can be shown to come from this
-    frame's file as it is now: their own metadata names this path, the file hasn't been
-    modified since they were written, it still has the digest the inventory recorded,
-    the canonical metadata was made in the same mode, and the infrared analysis at the
-    same thresholds. Anything less (a moved or replaced file) is prepared again."""
-    from .inventory import quick_digest
-    meta = complete(can / "meta.json")
-    if meta is None or not (can / "intensity.npy").exists() or (can / "intensity.npy").stat().st_size == 0:
-        return False
-    if meta.get("input") != frame["path"]:
-        return False
-    try:
-        if Path(frame["path"]).stat().st_mtime > (can / "meta.json").stat().st_mtime:
-            return False
-    except OSError:
-        return False
-    if ("camera_gain" in meta and meta["camera_gain"] is not None) != wanted["camera"]:
-        return False
-    try:
-        if quick_digest(Path(frame["path"])) != wanted["digest"]:
-            return False
-    except OSError:
-        return False
-    if wanted["ir"] is not None:
-        ir_meta = complete(ir / "meta.json")
-        if ir_meta is None or complete(reg / "registration.json") is None:
-            return False
-        # The native analysis records its thresholds as f32: equal within f32 rounding.
-        t = ir_meta.get("ir_analysis", {}).get("thresholds", {})
-        for key, value in zip(("strict", "candidate"), wanted["ir"]):
-            if t.get(key) is None or abs(t[key] - value) > 1e-6:
-                return False
-    return True
-
-
 def complete(meta: Path) -> dict | None:
     """The JSON at `meta` when it was written whole, else `None` (missing, empty or cut
     off: an output whose run stopped before it finished)."""
@@ -162,9 +126,8 @@ def data_main(argv=None):
             stamp = can / "prepared.json"
             if complete(stamp) == wanted:
                 continue  # prepared from this file, in this mode, at these thresholds
-            if not stamp.exists() and adoptable(frame, can, ir, reg, wanted):
-                stamp.write_text(json.dumps(wanted) + "\n")
-                continue
+            # Anything else, outputs without a stamp included, is prepared again: only a
+            # stamp written after this code prepared a frame says which bytes made it.
             # Marked as being refreshed, not removed: if this attempt fails, what is left
             # is never mistaken for older outputs to adopt.
             stamp.parent.mkdir(parents=True, exist_ok=True)
@@ -291,9 +254,14 @@ def data_main(argv=None):
             # A complete folder is reused only for the RAW its own meta.json names.
             done = a.out / name / "meta.json"
             made = complete(done)
-            if made is None and (a.out / name).exists():
+            verified = record.get(name, {}).get("content_source") == "developed" \
+                and record[name].get("content") == content
+            if (made is None or not verified) and (a.out / name).exists():
                 import shutil
-                shutil.rmtree(a.out / name)  # cut off mid-write: develop it again
+                # Cut off mid-write, or developed before its content was recorded: its
+                # pixels can't be tied to this RAW's bytes, so it is developed again.
+                shutil.rmtree(a.out / name)
+                made = None
             if made is not None:
                 made_from = made.get("input")
                 if made_from != str(raw):

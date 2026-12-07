@@ -171,7 +171,7 @@ def test_a_failed_development_leaves_nothing_usable(tmp_path, monkeypatch):
     assert not (tmp_path / "src" / "a__fail_1").exists()
 
 
-def test_an_unrecorded_folder_is_reused_only_for_its_own_raw(tmp_path, monkeypatch):
+def test_an_unrecorded_folder_is_never_used_and_is_developed_afresh(tmp_path, monkeypatch):
     import pytest
     from film_dust import synth as synth_module
     (tmp_path / "a__summer").mkdir()
@@ -190,9 +190,15 @@ def test_an_unrecorded_folder_is_reused_only_for_its_own_raw(tmp_path, monkeypat
     with pytest.raises(OSError):
         develop(tmp_path, monkeypatch, [f"{tmp_path}/a__summer=train"])
     monkeypatch.setattr(synth_module, "write_sources_record", real_write)
-    with pytest.raises(SystemExit):
-        develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
     assert synth_module.source_partition(tmp_path / "src" / "a__summer__IMG_1") is None
+    # The unrecorded folder is never used; the next RAW mapping onto its name develops
+    # it afresh and records itself, and the first RAW is then refused that name.
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
+    meta = json.loads((tmp_path / "src" / "a__summer__IMG_1" / "meta.json").read_text())
+    assert meta["input"] == str(tmp_path / "a" / "summer__IMG_1.CR2")
+    assert record["a__summer__IMG_1"]["shoot"] == "a"
+    with pytest.raises(SystemExit):
+        develop(tmp_path, monkeypatch, [f"{tmp_path}/a__summer=train"])
 
 
 class RandomSource:
@@ -273,7 +279,7 @@ def test_an_offline_legacy_source_still_blocks_a_same_named_copy(tmp_path, monke
     assert list(record) == ["old__IMG_1"]
 
 
-def test_prepare_redoes_outputs_made_from_another_file_or_thresholds(tmp_path, monkeypatch):
+def test_prepare_redoes_outputs_made_from_another_file(tmp_path, monkeypatch):
     from film_dust import cli, native, registration
     calls = []
     scan = tmp_path / "scan.tif"
@@ -355,3 +361,45 @@ def test_a_migrated_source_still_blocks_a_same_named_copy_after_its_raw_is_repla
     (src / "sources.json").write_text(json.dumps({"old__IMG_1": "train"}))
     record = develop(tmp_path, monkeypatch, [f"{tmp_path}/copy=test"])
     assert list(record) == ["old__IMG_1"]
+
+
+def test_unstamped_outputs_are_never_adopted(tmp_path, monkeypatch):
+    from film_dust import cli, native
+    from film_dust.inventory import quick_digest
+    calls = []
+    scan = tmp_path / "scan.tif"
+    scan.write_bytes(b"scan")
+
+    def fake_canonical(path, out, visible=False, camera=False):
+        calls.append(path)
+        out.mkdir(parents=True, exist_ok=True)
+        np.save(out / "intensity.npy", np.zeros((4, 4), np.float32))
+        (out / "meta.json").write_text(json.dumps({"input": str(path), "camera_gain": None}))
+    monkeypatch.setattr(native, "canonical", fake_canonical)
+    can = tmp_path / "w" / "canonical" / "f"
+    fake_canonical(scan, can)  # outputs from an older run, without a stamp
+    calls.clear()
+    inv = tmp_path / "inv.json"
+    inv.write_text(json.dumps({"frames": [{"id": "f", "path": str(scan), "digest": quick_digest(scan),
+                                           "header": {}, "native": {"ok": True}}]}))
+    cli.data_main(["prepare", "--inventory", str(inv), "--work", str(tmp_path / "w")])
+    assert len(calls) == 1
+
+
+def test_reusing_a_migrated_source_redevelops_it_first(tmp_path, monkeypatch):
+    (tmp_path / "old").mkdir()
+    (tmp_path / "copy").mkdir()
+    (tmp_path / "old" / "IMG_1.CR2").write_bytes(b"photo B, replacing A")
+    (tmp_path / "copy" / "IMG_1.CR2").write_bytes(b"photo A")
+    src = tmp_path / "src"
+    (src / "old__IMG_1").mkdir(parents=True)
+    np.save(src / "old__IMG_1" / "linear.npy", np.zeros((8, 8, 3), np.float32))
+    (src / "old__IMG_1" / "meta.json").write_text(json.dumps({"input": str(tmp_path / "old" / "IMG_1.CR2")}))
+    (src / "sources.json").write_text(json.dumps({"old__IMG_1": "train"}))
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/old=train"])
+    assert record["old__IMG_1"]["content_source"] == "developed"
+    # It now holds photo B, as recorded; photo A may enter test without leaking.
+    linear = np.load(src / "old__IMG_1" / "linear.npy")
+    assert linear.shape == (8, 8, 3) and abs(float(linear[0, 0, 0]) - 0.2) < 1e-6
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/copy=test"])
+    assert record["copy__IMG_1"]["partition"] == "test"
