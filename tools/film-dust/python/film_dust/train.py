@@ -132,6 +132,33 @@ def augment(x, y, rng, exposure):
     return np.ascontiguousarray(x, np.float32), np.ascontiguousarray(y)
 
 
+try:  # torch is the `train` extra; the data tools import this module without it
+    from torch.utils.data import IterableDataset as _Stream
+except ImportError:  # pragma: no cover
+    _Stream = object
+
+
+class Samples(_Stream):
+    """An endless stream of augmented (crop, labels) pairs drawn from `sources` with
+    probabilities `weights`, for a DataLoader: each worker draws from its own generator,
+    seeded by the run's seed and its index, so a run is reproducible for a given number
+    of workers."""
+
+    def __init__(self, sources, names, weights, seed, crop, exposure):
+        self.sources, self.names, self.weights = sources, names, weights
+        self.seed, self.crop, self.exposure = seed, crop, exposure
+
+    def __iter__(self):
+        import torch
+
+        info = torch.utils.data.get_worker_info()
+        rng = np.random.default_rng([self.seed, info.id if info else 0])
+        while True:
+            src = self.sources[self.names[int(rng.choice(len(self.names), p=self.weights))]]
+            x, y = augment(*src.sample(rng, self.crop), rng, self.exposure)
+            yield torch.from_numpy(x), torch.from_numpy(y)
+
+
 def masked_loss(logits, label):
     import torch
     import torch.nn.functional as F
@@ -227,15 +254,16 @@ def train(config_path: Path) -> dict:
     exposure = cfg.get("augment", {}).get("exposure")
     best, best_score, bad, history = None, -np.inf, 0, []
     guard = val.get("guard", {})
+    workers = int(cfg.get("workers", 8))
+    meta["workers"] = workers
+    stream = torch.utils.data.DataLoader(
+        Samples(sources, names, weights, seed, crop, exposure), batch_size=batch, num_workers=workers,
+        persistent_workers=workers > 0, prefetch_factor=4 if workers else None)
+    batches = iter(stream)
     for step in range(1, steps + 1):
-        xs, ys = [], []
-        for _ in range(batch):
-            src = sources[names[int(rng.choice(len(names), p=weights))]]
-            x, y = augment(*src.sample(rng, crop), rng, exposure)
-            xs.append(x)
-            ys.append(y)
-        x = torch.from_numpy(np.stack(xs)[:, None]).to(device)
-        y = torch.from_numpy(np.stack(ys)[:, None]).to(device)
+        xb, yb = next(batches)
+        x = xb[:, None].to(device)
+        y = yb[:, None].to(device)
         loss = masked_loss(model.logits(x), y)
         opt.zero_grad()
         loss.backward()

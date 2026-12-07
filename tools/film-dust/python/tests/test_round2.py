@@ -193,3 +193,19 @@ def test_an_unrecorded_folder_is_reused_only_for_its_own_raw(tmp_path, monkeypat
     with pytest.raises(SystemExit):
         develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
     assert synth_module.source_partition(tmp_path / "src" / "a__summer__IMG_1") is None
+
+
+def test_training_samples_are_reproducible_per_worker():
+    torch = __import__("pytest").importorskip("torch")
+    from film_dust import train
+
+    class Source:
+        def sample(self, rng, crop):
+            x = rng.random((crop, crop)).astype(np.float32)
+            return x, (x > 0.5).astype(np.uint8)
+    make = lambda: train.Samples({"s": Source()}, ["s"], np.array([1.0]), 7, 16, None)
+    a = torch.utils.data.DataLoader(make(), batch_size=4, num_workers=2)
+    b = torch.utils.data.DataLoader(make(), batch_size=4, num_workers=2)
+    for (xa, ya), (xb, yb), _ in zip(a, b, range(3)):
+        assert torch.equal(xa, xb) and torch.equal(ya, yb)
+        assert xa.shape == (4, 16, 16)

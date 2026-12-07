@@ -226,3 +226,44 @@ def inventory(root: Path, duplicate_bits: int = 12, use_native: bool = True,
 def write(manifest: dict, out: Path) -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+CAMERA_SUFFIXES = (".cr2", ".cr3", ".nef", ".arw", ".raf")
+
+
+def camera_inventory(folders: dict[str, Path], kind: str = "camera-bw") -> list[dict]:
+    """Negatives digitized with a camera, one roll per folder: `folders` maps a roll name
+    (unique, e.g. `E-Hasselblad/2025-06-27`) to its folder. Their RAWs aren't scanner
+    samples, so they are read only through the native program's experimental
+    `--camera` path; nothing here opens them. Frame ids are `<roll>/<file stem>`."""
+    entries = []
+    for roll, folder in sorted(folders.items()):
+        raws = sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in CAMERA_SUFFIXES and p.is_file())
+        stems = [r.stem for r in raws]
+        if len(stems) != len(set(stems)):
+            raise SystemExit(f"{folder} has two RAWs with one name in different subfolders")
+        for raw in raws:
+            entries.append({
+                "path": str(raw), "id": f"{roll}/{raw.stem}", "bytes": raw.stat().st_size,
+                "digest": quick_digest(raw), "header": {"lsi": {}, "camera_scan": True},
+                "native": {"ok": True, "camera": True}, "roll": roll, "film_kind": kind,
+                "session": roll, "polarity": "negative", "linear_declared": False,
+                "usable_infrared": False, "possible_duplicates": [],
+            })
+    return entries
+
+
+def merge(manifest: dict, frames: list[dict]) -> dict:
+    """`manifest` with `frames` added; an id already present is an error."""
+    ids = {f["id"] for f in manifest["frames"]}
+    clash = sorted(ids & {f["id"] for f in frames})
+    if clash:
+        raise SystemExit(f"frames already in the inventory: {clash[:5]}")
+    out = dict(manifest)
+    out["frames"] = sorted(manifest["frames"] + frames, key=lambda f: f["id"])
+    out["count"] = len(out["frames"])
+    out["summary"] = dict(manifest.get("summary", {}))
+    out["summary"]["film_kinds"] = {k: sum(f.get("film_kind") == k for f in out["frames"])
+                                    for k in sorted({f.get("film_kind") for f in out["frames"]})}
+    out["summary"]["rolls"] = sorted({f["roll"] for f in out["frames"] if f.get("roll")})
+    return out

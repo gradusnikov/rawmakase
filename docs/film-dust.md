@@ -18,7 +18,19 @@ validation and test regions of the B&W rolls are annotated and scored.
 |---|---|---|---|
 | Kodak Gold 200, SilverFast HDRi TIFF with infrared | 46 (one folder, still growing) | 1 | IR supervision (training only); no independent colour proxy evaluation |
 | Ilford HP5 Plus (traditional silver B&W), SilverFast 16-bit LinearRaw DNG, no infrared | 351 | 10 rolls (one folder each) | 6 rolls training (grain calibration), 2 validation, 2 test: real target-domain evaluation once annotated |
-| Canon EOS 77D CR2 photographs | 266 developed | 6 shoots | clean scene sources for synthesis, split by shoot (200 train, 57 validation, 9 test) |
+| Canon digital colour photographs (CR2) | developed per shoot | shoots on C: and E: | clean scene sources for synthesis, each shoot in one partition. `Pictures\Hasselblad` is **not** a source: it holds camera scans of negatives, which were first used by mistake and removed |
+| Negatives digitized with a camera (CR2: `Hasselblad` on C: and E:, `2025-09-02 Plan Filmowy`) | about 355 | 12 folders | their own film kind `camera-bw`, read through the experimental `--camera` path |
+
+### Camera-digitized negatives (experimental)
+
+`predict`, `heal` and `canonical` take `--camera` for a camera RAW of a negative: it is
+developed at full size (camera RGB, white balance divided out) and scaled by one gain
+for the whole frame so that its 99.5th percentile of intensity lands at
+`--camera-level` (0.85), then read as 16-bit samples. This is outside contract
+version 1, which is a film scanner's own samples, and provenance says so
+(`within_contract: false`, `camera_gain`). Such negatives are sampled at about
+50 px/mm against the scanner's 142, so synthesis takes `--defect-scale` to draw defects
+at that size, and their grain is calibrated on their own training folders.
 
 ## Where things are
 

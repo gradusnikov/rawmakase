@@ -50,6 +50,8 @@ enum Command {
         /// Also write the visible samples (uint16 H×W×C).
         #[arg(long)]
         visible: bool,
+        #[command(flatten)]
+        camera: CameraArgs,
     },
     /// Writes the infrared analysis before repair morphology: the attenuation
     /// score, the film region, raw support at the strict and candidate
@@ -83,6 +85,8 @@ enum Command {
         #[arg(long)]
         float: bool,
         #[command(flatten)]
+        camera: CameraArgs,
+        #[command(flatten)]
         runtime: RuntimeArgs,
     },
     /// Heals a scan's defects from an explicit mask within an explicit film
@@ -107,6 +111,8 @@ enum Command {
         /// The most of the film the mask may cover before nothing is healed.
         #[arg(long, default_value_t = offline::MAX_COVERAGE)]
         max_coverage: f32,
+        #[command(flatten)]
+        camera: CameraArgs,
     },
     /// Runs a pack's network on one float32 tensor (H×W) for parity checks.
     RunTensor {
@@ -150,6 +156,21 @@ enum Command {
         #[arg(long)]
         edge: Option<f32>,
     },
+}
+
+/// Experimental: a negative digitized with a camera instead of a film scanner. Its
+/// RAW is developed at full size (camera RGB, white balance divided out) and scaled
+/// by one gain for the whole frame so that its 99.5th percentile of intensity lands
+/// at `--camera-level`, where a scanner's clear film sits; then it is read as 16-bit
+/// scanner samples. This is outside the model's contract (version 1 is a film
+/// scanner's own samples) and is recorded as such in provenance.
+#[derive(clap::Args, Clone, Copy)]
+struct CameraArgs {
+    /// Read the input as a camera RAW of a negative.
+    #[arg(long)]
+    camera: bool,
+    #[arg(long, default_value_t = 0.85)]
+    camera_level: f32,
 }
 
 #[derive(clap::Args)]
@@ -199,7 +220,8 @@ fn run(cli: Cli) -> Result<()> {
             input,
             out,
             visible,
-        } => canonical(&input, &out, visible),
+            camera,
+        } => canonical(&input, &out, visible, camera),
         Command::IrAnalysis {
             input,
             out,
@@ -213,8 +235,9 @@ fn run(cli: Cli) -> Result<()> {
             out,
             threshold,
             float,
+            camera,
             runtime,
-        } => predict(&input, &model, &out, threshold, float, &runtime),
+        } => predict(&input, &model, &out, threshold, float, camera, &runtime),
         Command::Heal {
             input,
             mask,
@@ -223,14 +246,18 @@ fn run(cli: Cli) -> Result<()> {
             threshold,
             dilation,
             max_coverage,
+            camera,
         } => heal(
             &input,
             &mask,
             &film_region,
             &out,
-            threshold,
-            dilation,
-            max_coverage,
+            Repair {
+                threshold,
+                dilation,
+                max_coverage,
+            },
+            camera,
         ),
         Command::RunTensor {
             model,
@@ -262,6 +289,53 @@ fn read_negative(path: &Path) -> Result<scanner::ScannerSamples> {
         );
     }
     Ok(scan)
+}
+
+/// The input as scanner samples: a scan read as the contract says ([`read_negative`]),
+/// or with `camera` a camera RAW of a negative ([`CameraArgs`]), and the gain applied.
+fn read_input(path: &Path, camera: CameraArgs) -> Result<(scanner::ScannerSamples, Option<f32>)> {
+    if !camera.camera {
+        return Ok((read_negative(path)?, None));
+    }
+    let level = camera.camera_level;
+    if !(level > 0. && level <= 1.) {
+        bail!("--camera-level must be in (0, 1], not {level}");
+    }
+    let lenses = rawmakase_decode::photo::LensProfiles::in_dirs(Vec::new());
+    let raw = rawmakase_decode::photo::open(path, &lenses)?;
+    let frame = raw.develop_frame(
+        rawmakase_model::camera_data::Demosaic::Rawmakase,
+        Cancel::NEVER,
+    )?;
+    let mut means: Vec<f32> = frame
+        .pixels
+        .iter()
+        .step_by(7)
+        .map(|p| (p[0] + p[1] + p[2]) / 3.)
+        .collect();
+    means.sort_by(f32::total_cmp);
+    let high = means
+        .get(means.len() * 995 / 1000)
+        .copied()
+        .filter(|v| *v > 0.)
+        .context("the RAW is black")?;
+    let gain = level / high;
+    let samples = frame
+        .pixels
+        .iter()
+        .flat_map(|p| p.map(|v| ((v * gain).clamp(0., 1.) * 65535.).round() as u16))
+        .collect();
+    let scan = scanner::ScannerSamples {
+        width: frame.width,
+        height: frame.height,
+        channels: 3,
+        samples,
+        infrared: None,
+        infrared_unsupported: None,
+        negative: Some(true),
+        software: "camera RAW of a negative (experimental, outside contract v1)".into(),
+    };
+    Ok((scan, Some(gain)))
 }
 
 fn inspect(path: &Path) -> serde_json::Value {
@@ -304,8 +378,8 @@ fn write_json(path: &Path, value: &serde_json::Value) -> Result<()> {
         .with_context(|| format!("{}", path.display()))
 }
 
-fn canonical(input: &Path, out: &Path, visible: bool) -> Result<()> {
-    let scan = read_negative(input)?;
+fn canonical(input: &Path, out: &Path, visible: bool, camera: CameraArgs) -> Result<()> {
+    let (scan, gain) = read_input(input, camera)?;
     std::fs::create_dir_all(out)?;
     let (w, h) = (scan.width as usize, scan.height as usize);
     let values = intensity::from_samples(&scan.samples, scan.channels)
@@ -321,7 +395,10 @@ fn canonical(input: &Path, out: &Path, visible: bool) -> Result<()> {
     if let Some(plane) = &scan.infrared {
         npy::write(&out.join("infrared.npy"), &[h, w], plane.samples())?;
     }
-    write_json(&out.join("meta.json"), &meta(&scan, input))
+    let mut info = meta(&scan, input);
+    info["camera_gain"] = json!(gain);
+    info["within_contract"] = json!(gain.is_none());
+    write_json(&out.join("meta.json"), &info)
 }
 
 fn ir_analysis(input: &Path, out: &Path, strict: f32, candidate: f32, repair: f32) -> Result<()> {
@@ -394,11 +471,12 @@ fn predict(
     out: &Path,
     threshold: f32,
     float: bool,
+    camera: CameraArgs,
     args: &RuntimeArgs,
 ) -> Result<()> {
     let started = Instant::now();
     let mut model = load_model(pack_dir, args)?;
-    let scan = read_negative(input)?;
+    let (scan, gain) = read_input(input, camera)?;
     std::fs::create_dir_all(out)?;
     let (w, h) = (scan.width as usize, scan.height as usize);
     let values = intensity::from_samples(&scan.samples, scan.channels)
@@ -461,6 +539,8 @@ fn predict(
         "inference_seconds": inference_seconds,
         "total_seconds": started.elapsed().as_secs_f32(),
         "tool_version": env!("CARGO_PKG_VERSION"),
+        "camera_gain": gain,
+        "within_contract": gain.is_none(),
     });
     write_json(&out.join("provenance.json"), &info)
 }
@@ -539,16 +619,29 @@ fn check_shape(shape: &[usize], w: usize, h: usize) -> Result<()> {
     Ok(())
 }
 
+/// How a mask becomes a repair: the confidence it is cut at, the dilation around it
+/// and the most of the film it may cover.
+#[derive(Clone, Copy)]
+struct Repair {
+    threshold: f32,
+    dilation: u32,
+    max_coverage: f32,
+}
+
 fn heal(
     input: &Path,
     mask_path: &Path,
     region_path: &Path,
     out: &Path,
-    threshold: f32,
-    dilation: u32,
-    max_coverage: f32,
+    repair: Repair,
+    camera: CameraArgs,
 ) -> Result<()> {
-    let scan = read_negative(input)?;
+    let Repair {
+        threshold,
+        dilation,
+        max_coverage,
+    } = repair;
+    let (scan, gain) = read_input(input, camera)?;
     let (w, h) = (scan.width as usize, scan.height as usize);
     let confidence = read_mask(mask_path, w, h)?;
     let region = region::FilmRegion::read(region_path)?;
@@ -606,6 +699,7 @@ fn heal(
         "result": format!("{healed:?}"),
         "refused": matches!(healed, offline::Healed::Refused { .. }),
         "space": "scanner linear samples / 65535, same orientation and grid as the input",
+        "camera_gain": gain,
         "method": rawmakase_engine::develop::retouch::infrared::rendered(),
         "seconds": started.elapsed().as_secs_f32(),
     });

@@ -49,11 +49,15 @@ class SynthConfig:
     zero_grain_share: float = 0.1
     zero_defect_share: float = 0.15
     dust_count: tuple[int, int] = (0, 12)
-    hair_count: tuple[int, int] = (0, 2)
+    hair_count: tuple[int, int] = (0, 4)
     dust_radius: tuple[float, float] = (0.8, 14.0)
     hair_width: tuple[float, float] = (0.7, 3.0)
     hair_length: tuple[float, float] = (25.0, 300.0)
     opacity: tuple[float, float] = (0.35, 1.0)
+    # Defect sizes are given at a film scanner's 3600 dpi (about 142 px/mm); a sample
+    # draws one factor from this range for all its defects, to make data at another
+    # sampling (a camera-digitized negative at about 50 px/mm is near 0.35).
+    defect_scale: tuple[float, float] = (1.0, 1.0)
     blur_sigma: tuple[float, float] = (0.35, 1.2)
     noise_gain: tuple[float, float] = (1e-6, 2e-5)   # variance per unit transmission
     noise_floor: tuple[float, float] = (1e-8, 1e-6)  # variance at zero
@@ -241,7 +245,7 @@ def hair_shape(rng, size, width, length) -> np.ndarray:
     return (dist <= width * SUPER / 2).astype(np.float64)
 
 
-def defects(rng, cfg: SynthConfig, exemplars: list[Path]) -> tuple[np.ndarray, list[dict]]:
+def defects(rng, cfg: SynthConfig, exemplars: list[Path], scale: float = 1.0) -> tuple[np.ndarray, list[dict]]:
     """Attenuation `opacity · coverage` (max over shapes) and the shapes' parameters."""
     size = cfg.size
     att = np.zeros((size, size))
@@ -249,12 +253,12 @@ def defects(rng, cfg: SynthConfig, exemplars: list[Path]) -> tuple[np.ndarray, l
     if rng.random() < cfg.zero_defect_share:
         return att, shapes
     for _ in range(int(rng.integers(cfg.dust_count[0], cfg.dust_count[1] + 1))):
-        radius = float(np.exp(rng.uniform(np.log(cfg.dust_radius[0]), np.log(cfg.dust_radius[1]))))
+        radius = float(np.exp(rng.uniform(np.log(cfg.dust_radius[0]), np.log(cfg.dust_radius[1])))) * scale
         cov = dust_shape(rng, size, radius)
         shapes.append({"kind": "dust", "radius": radius})
         att = np.maximum(att, uniform(rng, cfg.opacity) * cov.reshape(size, SUPER, size, SUPER).mean((1, 3)))
     for _ in range(int(rng.integers(cfg.hair_count[0], cfg.hair_count[1] + 1))):
-        width, length = uniform(rng, cfg.hair_width), uniform(rng, cfg.hair_length)
+        width, length = uniform(rng, cfg.hair_width) * max(scale, 0.5), uniform(rng, cfg.hair_length) * scale
         cov = hair_shape(rng, size, width, length)
         shapes.append({"kind": "hair", "width": width, "length": length})
         att = np.maximum(att, uniform(rng, cfg.opacity) * cov.reshape(size, SUPER, size, SUPER).mean((1, 3)))
@@ -262,14 +266,14 @@ def defects(rng, cfg: SynthConfig, exemplars: list[Path]) -> tuple[np.ndarray, l
         from PIL import Image
         path = exemplars[int(rng.integers(len(exemplars)))]
         ex = np.asarray(Image.open(path).convert("L"), np.float64) / 255.0
-        scale = rng.uniform(0.25, 1.0)
-        ex = ndimage.zoom(ex, scale, order=1)
+        zoom = rng.uniform(0.25, 1.0) * scale
+        ex = ndimage.zoom(ex, zoom, order=1)
         ex = np.rot90(ex, int(rng.integers(4)))
         h, w = min(ex.shape[0], size), min(ex.shape[1], size)
         y0, x0 = rng.integers(0, size - h + 1), rng.integers(0, size - w + 1)
         layer = np.zeros((size, size))
         layer[y0:y0 + h, x0:x0 + w] = ex[:h, :w]
-        shapes.append({"kind": "exemplar", "file": path.name, "scale": scale})
+        shapes.append({"kind": "exemplar", "file": path.name, "scale": zoom})
         att = np.maximum(att, uniform(rng, cfg.opacity) * layer)
     return np.clip(att, 0, 1), shapes
 
@@ -311,7 +315,8 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
     grain_rng = sample_rng(seed, index, "grain", partition)
     grained, grain = add_grain(transmission, grain_rng, cfg)
     defect_rng = sample_rng(seed, index, "defects", partition)
-    attenuation, shapes = defects(defect_rng, cfg, exemplars)
+    scale = float(np.exp(defect_rng.uniform(*np.log(cfg.defect_scale))))
+    attenuation, shapes = defects(defect_rng, cfg, exemplars, scale)
     clean_t = grained
     damaged_t = grained * (1 - attenuation)
     scan_rng = sample_rng(seed, index, "scan", partition)
@@ -324,6 +329,7 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
     coverage = ndimage.gaussian_filter(attenuation, sigma, mode="reflect").astype(np.float32)
     label = labels_from(clean, damaged, coverage, cfg)
     meta = {"index": index, "seed": seed, "source": source, "film": film, "grain": grain, "defects": shapes,
+            "defect_scale": scale,
             "scan": {"blur_sigma": sigma, "noise_gain": gain, "noise_floor": floor},
             "generator_version": GENERATOR_VERSION, "grain_backend": "rawmakase", "partition": partition}
     return {"clean": clean, "damaged": damaged, "coverage": coverage, "label": label, "meta": meta}

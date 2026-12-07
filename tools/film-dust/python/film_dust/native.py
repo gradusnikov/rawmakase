@@ -49,9 +49,13 @@ def inspect(paths: list[Path]) -> list[dict]:
     return [json.loads(line) for line in out.splitlines() if line.strip()]
 
 
-def canonical(scan: Path, out: Path, visible: bool = False) -> dict:
-    """Writes the scan's canonical tensors into `out` and returns its meta.json."""
+def canonical(scan: Path, out: Path, visible: bool = False, camera: bool = False) -> dict:
+    """Writes the scan's canonical tensors into `out` and returns its meta.json. With
+    `camera`, the input is a camera RAW of a negative, read through the native
+    program's experimental `--camera` path (outside the scanner contract)."""
     args = ["canonical", scan, "--out", out]
+    if camera:
+        args.append("--camera")
     if visible:
         args.append("--visible")
     run(*args)

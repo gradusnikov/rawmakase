@@ -28,6 +28,10 @@ def data_main(argv=None):
     s.add_argument("scans", type=Path)
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--include", nargs="*", help="only these top-level folders of SCANS")
+    s = sub.add_parser("inventory-camera", help="add negatives digitized with a camera, one roll per folder")
+    s.add_argument("--inventory", type=Path, required=True, help="the inventory to add them to")
+    s.add_argument("--roll", nargs="+", required=True, metavar="NAME=FOLDER")
+    s.add_argument("--kind", default="camera-bw")
     s = sub.add_parser("prepare", help="canonical tensors, IR analysis and registration per frame (native)")
     s.add_argument("--inventory", type=Path, required=True)
     s.add_argument("--work", type=Path, required=True)
@@ -62,6 +66,8 @@ def data_main(argv=None):
     s.add_argument("--size", type=int, default=512)
     s.add_argument("--grain-calibration", type=Path, help="JSON from `grain-calibrate`")
     s.add_argument("--jobs", type=int, default=1)
+    s.add_argument("--defect-scale", type=float, nargs=2, metavar=("LO", "HI"),
+                   help="defect size factor range relative to 3600 dpi (camera-digitized negatives: about 0.3 0.45)")
     s = sub.add_parser("develop-sources", help="camera RAWs developed natively into clean linear sources")
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--assign", nargs="+", required=True, metavar="FOLDER=PARTITION",
@@ -81,6 +87,13 @@ def data_main(argv=None):
         manifest = inventory.inventory(a.scans, include=a.include)
         inventory.write(manifest, a.out)
         print(json.dumps(manifest["summary"], indent=2))
+    elif a.command == "inventory-camera":
+        from . import inventory
+        folders = dict(item.split("=", 1) for item in a.roll)
+        frames = inventory.camera_inventory({k: Path(v) for k, v in folders.items()}, a.kind)
+        manifest = inventory.merge(json.loads(a.inventory.read_text()), frames)
+        inventory.write(manifest, a.inventory)
+        print(json.dumps(manifest["summary"]["film_kinds"]))
     elif a.command == "prepare":
         from . import native, registration
         manifest = json.loads(a.inventory.read_text())
@@ -91,7 +104,7 @@ def data_main(argv=None):
                 print(f"{frame['id']}: skipped: {frame.get('native', {}).get('error') or frame.get('error')}")
                 continue
             can, ir, reg = (a.work / k / frame["id"] for k in ("canonical", "ir", "registration"))
-            native.canonical(Path(frame["path"]), can)
+            native.canonical(Path(frame["path"]), can, camera=bool(frame.get("native", {}).get("camera")))
             if frame.get("usable_infrared"):
                 native.ir_analysis(Path(frame["path"]), ir, a.strict, a.candidate)
                 rep = registration.check(can, ir, reg)
@@ -135,6 +148,9 @@ def data_main(argv=None):
         cfg = synth.SynthConfig(size=a.size)
         if a.grain_calibration:
             cfg = cfg.calibrated(a.grain_calibration)
+        if a.defect_scale:
+            from dataclasses import replace
+            cfg = replace(cfg, defect_scale=tuple(a.defect_scale))
         stats = synth.run(a.out, a.count, a.seed, cfg, a.partition, sources, exemplars, a.jobs)
         print(json.dumps(stats))
 
