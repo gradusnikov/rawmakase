@@ -22,7 +22,7 @@ the data, the rules each stage follows and what has been measured.
 |---|---|---|---|
 | Kodak Gold 200, SilverFast HDRi TIFF with infrared | 110 (one folder) | 1 | IR supervision (training only); no independent colour proxy evaluation |
 | Ilford HP5 Plus (traditional silver B&W), SilverFast 16-bit LinearRaw DNG, no infrared | 351 | 10 rolls (one folder each) | 6 rolls training (grain calibration), 2 validation, 2 test: real target-domain evaluation once annotated |
-| Canon digital colour photographs (CR2) | 566 developed | 14 shoots | clean scene sources for synthesis, each shoot in one partition (training 9, validation 3, test 2). `Pictures\Hasselblad` is **not** a source: it holds camera scans of negatives, which were first used by mistake and removed |
+| Canon digital colour photographs (CR2) | 566 developed | 15 shoots | clean scene sources for synthesis, each shoot in one partition (training 9 shoots and 420 photographs, validation 3 and 97, test 3 and 49). `Pictures\Hasselblad` is **not** a source: it holds camera scans of negatives, which were first used by mistake and removed |
 | Negatives digitized with a camera (CR2: the `Hasselblad` folders and `2025-09-02 Plan Filmowy`) | 246 | 12 rolls | their own film kind `camera-bw`, read through the experimental `--camera` path: 7 rolls training, 3 validation, 2 test |
 
 ### Camera-digitized negatives (experimental)
