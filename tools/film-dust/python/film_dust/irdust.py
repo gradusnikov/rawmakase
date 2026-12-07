@@ -35,13 +35,19 @@ MIN_WINDOWS = 3
 MAX_SPREAD = 1.0
 
 
+# A window counts as a measurement only as `registration.check` counts it.
+MIN_CORRELATION = 0.3
+
+
 def registration_quality(record: dict) -> dict:
     """The frame's offset (infrared onto visible), the measured windows' largest distance
-    from it, and whether it is trusted."""
-    windows = [w for w in record.get("windows", []) if "dy" in w]
-    shift = record.get("shift")
-    if not windows or shift is None:
-        return {"shift": None, "windows": len(windows), "spread": None, "reliable": False}
+    from it, and whether it is trusted. Only windows the registration step itself accepts
+    as measurements (a shift and a correlation above `MIN_CORRELATION`) count, and the
+    offset is their median, recomputed here from that same set."""
+    windows = [w for w in record.get("windows", []) if "dy" in w and w.get("correlation", 0) > MIN_CORRELATION]
+    if not windows:
+        return {"shift": None, "windows": 0, "spread": None, "reliable": False}
+    shift = [float(np.median([w["dy"] for w in windows])), float(np.median([w["dx"] for w in windows]))]
     spread = max(float(np.hypot(w["dy"] - shift[0], w["dx"] - shift[1])) for w in windows)
     return {"shift": [float(shift[0]), float(shift[1])], "windows": len(windows), "spread": spread,
             "reliable": len(windows) >= MIN_WINDOWS and spread <= MAX_SPREAD}
@@ -120,15 +126,19 @@ def sham(crop: np.ndarray, request: np.ndarray) -> list[dict]:
     the estimate inside it (all healer error: there is no dust)."""
     healed, repaired, outcome = heal_crop(crop, request)
     a, valid = estimate(crop, healed)
-    lab, n = ndimage.label(request)
+    # The unit is a region the healer repaired (its own mask, dilated and 4-connected as
+    # it works), one observation each, holding however many requested shapes it joined.
+    lab, n = ndimage.label(repaired)
     rows = []
     for k in range(1, n + 1):
-        where = (lab == k) & valid
-        if where.sum() < 3:
+        unit = lab == k
+        where = unit & valid
+        if not where.any():
             continue
-        level, texture = strata(crop, lab == k)
+        level, texture = strata(crop, unit)
         v = a[where]
         rows.append({"level": level, "texture": texture, "pixels": int(where.sum()),
+                     "requested_px": int((unit & request).sum()), "shapes": int(ndimage.label(unit & request)[1]),
                      "max": float(v.max()), "mean": float(v.mean()), "p95": float(np.percentile(v, 95))})
     return rows
 
@@ -157,6 +167,41 @@ def inject(crop: np.ndarray, attenuation: np.ndarray, threshold: float) -> dict:
             "outcome": outcome}
 
 
+def inject_components(crop: np.ndarray, components: list[np.ndarray], thresholds: dict) -> list[dict]:
+    """Adds several known attenuation shapes (each a full-crop map, apart) to clean film,
+    heals them together as the extraction would, and scores each shape on its own against
+    the threshold of its own stratum (`thresholds`: "level/texture" -> value); a shape whose
+    stratum has no threshold is reported unsupported, never scored with another's."""
+    total = np.maximum.reduce(components)
+    damaged = np.asarray(crop, np.float64) * (1 - total[..., None])
+    request = ndimage.binary_dilation(total > 0.02, iterations=2)
+    healed, repaired, outcome = heal_crop(damaged, request)
+    a, valid = estimate(damaged, healed)
+    rows = []
+    for att in components:
+        support = att > 0.02
+        level, texture = strata(crop, support)
+        key = f"{level}/{texture}"
+        row = {"level": level, "texture": texture, "support_px": int((support & valid).sum()),
+               "peak": float(att.max())}
+        if key not in thresholds:
+            rows.append({**row, "unsupported": True})
+            continue
+        t = thresholds[key]
+        near = ndimage.binary_dilation(support, iterations=6)
+        truth = (att >= t) & valid
+        found = (np.nan_to_num(a) >= t) & near & request & valid
+        inter, union = (truth & found).sum(), (truth | found).sum()
+        s = support & valid
+        rows.append({**row, "threshold": t, "true_px": int(truth.sum()), "found_px": int(found.sum()),
+                     "iou": float(inter / union) if union else None,
+                     "recall": float(inter / truth.sum()) if truth.sum() else None,
+                     "precision": float(inter / found.sum()) if found.sum() else None,
+                     "bias": float((a[s] - att[s]).mean()) if s.any() else None,
+                     "abs_error": float(np.abs(a[s] - att[s]).mean()) if s.any() else None})
+    return rows, outcome
+
+
 def thresholds(rows: list[dict], quantile: float = 0.999) -> dict:
     """Per (level, texture) stratum, the `quantile` of sham requests' largest estimates:
     a threshold that clean film exceeds in about 1 - quantile of requests."""
@@ -173,12 +218,12 @@ def clean_boxes(candidates: np.ndarray, film: tuple[int, int, int, int], rng: np
     """Top-left corners of up to `count` crops inside `film` (x0, y0, x1, y1) holding no
     (registered, widened) infrared candidate within `margin` pixels."""
     x0, y0, x1, y1 = film
-    near = ndimage.binary_dilation(candidates[::4, ::4], iterations=max(1, margin // 4))
     out = []
     for _ in range(count * 40):
         x = int(rng.integers(x0, x1 - CROP))
         y = int(rng.integers(y0, y1 - CROP))
-        if near[y // 4:(y + CROP) // 4 + 1, x // 4:(x + CROP) // 4 + 1].any():
+        # Checked on the full-resolution mask, crop and margin: no candidate, however small.
+        if candidates[max(0, y - margin):y + CROP + margin, max(0, x - margin):x + CROP + margin].any():
             continue
         if any(abs(x - a) < CROP and abs(y - b) < CROP for a, b in out):
             continue

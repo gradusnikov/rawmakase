@@ -11,7 +11,7 @@ needs_native = pytest.mark.skipif(not os.environ.get("FILM_DUST_BIN") and not os
 
 
 def test_registration_needs_enough_agreeing_windows():
-    win = lambda dy, dx: {"dy": dy, "dx": dx}
+    win = lambda dy, dx, c=0.9: {"dy": dy, "dx": dx, "correlation": c}
     good = irdust.registration_quality({"shift": [-1.8, 0.0], "windows": [win(-1.7, 0.1), win(-1.9, -0.2), win(-1.8, 0.3)]})
     assert good["reliable"] and good["spread"] < 0.5
     assert not irdust.registration_quality({"shift": [-3.4, -1.5], "windows": [win(-3.4, -1.5)]})["reliable"]
@@ -58,3 +58,29 @@ def test_sham_repairs_measure_healer_error_and_injected_dust_is_recovered(monkey
     att[np.hypot(yy - 256, xx - 256) < 8] = 0.8
     res = irdust.inject(crop, att, threshold=0.4)
     assert res["iou"] > 0.7 and abs(res["bias"]) < 0.15
+
+
+
+def test_weak_windows_dont_count_toward_registration():
+    win = lambda dy, dx, c: {"dy": dy, "dx": dx, "correlation": c}
+    q = irdust.registration_quality({"shift": [0, 0], "windows": [win(0, 0, 0.9), win(0.1, 0, 0.01), win(0, 0.1, 0.01)]})
+    assert q["windows"] == 1 and not q["reliable"]
+
+
+def test_a_single_small_candidate_keeps_a_crop_out():
+    m = np.zeros((600, 600), bool)
+    m[302, 302] = True
+    cand = irdust.registered(m, {"shift": [0, 0], "spread": 0.0})
+    assert irdust.clean_boxes(cand, (0, 0, 600, 600), np.random.default_rng(42), 3) == []
+
+
+@needs_native
+def test_a_diagonal_strand_is_one_sham_observation(monkeypatch):
+    if not os.environ.get("FILM_DUST_BIN"):
+        monkeypatch.setenv("FILM_DUST_BIN", os.path.join(os.path.dirname(__file__), "../../../../target/release/film-dust"))
+    crop = np.full((64, 64, 3), 0.3)
+    req = np.zeros((64, 64), bool)
+    for k in range(15):
+        req[20 + k, 20 + k] = True
+    rows = irdust.sham(crop, req)
+    assert len(rows) == 1 and rows[0]["shapes"] >= 1 and rows[0]["pixels"] > 15
