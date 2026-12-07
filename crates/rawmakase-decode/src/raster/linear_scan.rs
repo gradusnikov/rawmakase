@@ -59,35 +59,21 @@ pub(super) fn scan_facts(path: &Path) -> Option<ScanFacts> {
     })
 }
 
-/// The value of the `LSI/` attribute `name` on the packet's `rdf:Description`s,
-/// where SilverFast writes its top-level facts; `None` when it is absent or given
-/// twice differently.
+/// The value of the image's `LSI/` property `name` (where SilverFast writes its
+/// top-level facts), read as [`lsi_properties`] reads them: as an attribute or as an
+/// element of plain text, trimmed; `None` when it is absent or given twice
+/// differently.
 fn lsi_attribute(packet: &[u8], name: &str) -> Option<String> {
-    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-    const META: &str = "adobe:ns:meta/";
-    let text = std::str::from_utf8(packet).ok()?;
-    let doc = roxmltree::Document::parse(text.trim_end_matches('\0')).ok()?;
-    let root = doc.root_element();
-    let rdf = match root.has_tag_name((RDF, "RDF")) {
-        true => root,
-        false => root.children().find(|n| n.has_tag_name((RDF, "RDF")))?,
-    };
-    if !root.has_tag_name((RDF, "RDF")) && !root.has_tag_name((META, "xmpmeta")) {
-        return None;
-    }
-    let mut found: Option<String> = None;
-    for description in rdf
-        .children()
-        .filter(|n| n.has_tag_name((RDF, "Description")))
-    {
-        if let Some(value) = description.attribute((LSI, name)) {
-            match &found {
-                Some(earlier) if earlier != value => return None,
-                _ => found = Some(value.to_string()),
-            }
+    let mut fact = Fact::Absent;
+    for (n, v) in lsi_properties(packet)? {
+        if n == name {
+            fact.give(&v);
         }
     }
-    found
+    match fact {
+        Fact::Given(v) => Some(v),
+        _ => None,
+    }
 }
 
 /// The first page's `Software` and XMP of the TIFF at `path`, each only when its
@@ -214,34 +200,43 @@ fn lists_tag(path: &Path, tag: u16) -> Option<bool> {
 /// of plain text. That `rdf:RDF` is the packet's root or the root `x:xmpmeta`
 /// wrapper's child; one nested anywhere else (inside a property) is not the image's.
 fn declares_linear(packet: &[u8]) -> bool {
-    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-    let Ok(text) = std::str::from_utf8(packet) else {
-        return false;
-    };
-    let Ok(doc) = roxmltree::Document::parse(text.trim_end_matches('\0')) else {
-        return false;
-    };
-    const META: &str = "adobe:ns:meta/";
-    let root = doc.root_element();
-    let rdf = match root.has_tag_name((RDF, "RDF")) {
-        true => Some(root),
-        // Early XMP wrote `x:xapmeta`.
-        false if root.has_tag_name((META, "xmpmeta")) || root.has_tag_name((META, "xapmeta")) => {
-            root.children().find(|n| n.has_tag_name((RDF, "RDF")))
-        }
-        false => None,
-    };
-    let Some(rdf) = rdf else {
+    let Some(properties) = lsi_properties(packet) else {
         return false;
     };
     let mut facts = Facts::default();
+    for (name, value) in &properties {
+        facts.give(name, value);
+    }
+    facts.linear()
+}
+
+/// The image's own `LSI/` properties, in order, as (name, value): those of each
+/// `rdf:Description` of the packet's `rdf:RDF`, as attributes or as elements of plain
+/// text (a structure or an array gives an empty value, which no fact takes). That
+/// `rdf:RDF` is the packet's root or the child of its root `x:xmpmeta` (or, as early
+/// XMP wrote, `x:xapmeta`) wrapper; one nested anywhere else is not the image's.
+/// `None` when the packet isn't XML or holds no such `rdf:RDF`.
+fn lsi_properties(packet: &[u8]) -> Option<Vec<(String, String)>> {
+    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    const META: &str = "adobe:ns:meta/";
+    let text = std::str::from_utf8(packet).ok()?;
+    let doc = roxmltree::Document::parse(text.trim_end_matches('\0')).ok()?;
+    let root = doc.root_element();
+    let rdf = match root.has_tag_name((RDF, "RDF")) {
+        true => root,
+        false if root.has_tag_name((META, "xmpmeta")) || root.has_tag_name((META, "xapmeta")) => {
+            root.children().find(|n| n.has_tag_name((RDF, "RDF")))?
+        }
+        false => return None,
+    };
+    let mut out = Vec::new();
     for description in rdf
         .children()
         .filter(|n| n.has_tag_name((RDF, "Description")))
     {
         for a in description.attributes() {
             if a.namespace() == Some(LSI) {
-                facts.give(a.name(), a.value());
+                out.push((a.name().to_owned(), a.value().to_owned()));
             }
         }
         for property in description.children().filter(|n| n.is_element()) {
@@ -249,8 +244,6 @@ fn declares_linear(packet: &[u8]) -> bool {
             if name.namespace() != Some(LSI) {
                 continue;
             }
-            // A value of plain text; anything else (a structure, an array) is no
-            // value these properties take.
             let plain = !property.children().any(|c| c.is_element())
                 && !property.attributes().any(|a| a.namespace() == Some(RDF));
             let value: String = match plain {
@@ -260,10 +253,10 @@ fn declares_linear(packet: &[u8]) -> bool {
                     .collect(),
                 false => String::new(),
             };
-            facts.give(name.name(), &value);
+            out.push((name.name().to_owned(), value));
         }
     }
-    facts.linear()
+    Some(out)
 }
 
 /// The `LSI/` properties the declaration is made of, as given.
@@ -311,5 +304,55 @@ impl Facts {
         self.hdr_scan == Fact::Given("Yes".into())
             && self.gamma.is_one()
             && (self.maker_notes_gamma == Fact::Absent || self.maker_notes_gamma.is_one())
+    }
+}
+
+#[cfg(test)]
+mod parser_tests {
+    use super::*;
+
+    fn packet(wrapper: &str, description: &str) -> Vec<u8> {
+        format!(
+            r#"<x:{wrapper} xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:Silverfast="LSI/" {description}</rdf:Description></rdf:RDF></x:{wrapper}>"#
+        )
+        .into_bytes()
+    }
+
+    /// The negative fact reads as the linear declaration does: as an attribute or an
+    /// element, under either wrapper, trimmed.
+    #[test]
+    fn the_negative_fact_reads_like_the_linear_declaration() {
+        for wrapper in ["xmpmeta", "xapmeta"] {
+            let attr = packet(wrapper, r#"Silverfast:Negative=" Yes ">"#);
+            assert_eq!(lsi_attribute(&attr, "Negative").as_deref(), Some("Yes"));
+            let element = packet(
+                wrapper,
+                "><Silverfast:Negative>\n  No\n</Silverfast:Negative>",
+            );
+            assert_eq!(lsi_attribute(&element, "Negative").as_deref(), Some("No"));
+            let linear = packet(
+                wrapper,
+                "><Silverfast:HDRScan>Yes</Silverfast:HDRScan><Silverfast:Gamma> 1 </Silverfast:Gamma>",
+            );
+            assert!(declares_linear(&linear));
+        }
+        let both = packet(
+            "xmpmeta",
+            r#"Silverfast:Negative="Yes"><Silverfast:Negative>No</Silverfast:Negative>"#,
+        );
+        assert_eq!(lsi_attribute(&both, "Negative"), None);
+        let agreeing = packet(
+            "xmpmeta",
+            r#"Silverfast:Negative="Yes"><Silverfast:Negative>Yes</Silverfast:Negative>"#,
+        );
+        assert_eq!(lsi_attribute(&agreeing, "Negative").as_deref(), Some("Yes"));
+        assert_eq!(lsi_attribute(b"not xml", "Negative"), None);
+        assert_eq!(
+            lsi_attribute(
+                &packet("other", r#"Silverfast:Negative="Yes">"#),
+                "Negative"
+            ),
+            None
+        );
     }
 }

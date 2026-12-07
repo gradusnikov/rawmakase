@@ -103,12 +103,16 @@ pub fn dilate(mask: &[bool], width: usize, height: usize, steps: u32) -> Vec<boo
 pub enum Healed {
     /// Every region of the mask that lies inside the film was healed.
     Done {
+        /// Regions healed: those inside the film, not touching its edge (those are
+        /// `at_film_edge`, apart).
         regions: usize,
-        /// Regions that took a donor's texture, and those the membrane alone filled.
+        /// Of `regions`, those that took a donor's texture, and those the membrane
+        /// alone filled.
         from_donor: usize,
         diffused: usize,
-        /// Pixels the mask covered, and those left as they were because no clean
-        /// film was in reach.
+        /// Pixels the mask covered within the film, those of regions at its edge
+        /// included (`at_film_edge_pixels` of them); and of the healed regions' pixels,
+        /// those left as they were because no clean film was in reach.
         pixels: usize,
         unhealed: usize,
         /// Regions, and their pixels, left as they were because they touch the

@@ -21,8 +21,15 @@ use crate::contract::Tiling;
 use crate::model::TileModel;
 use rawmakase_cancel::Cancel;
 
-/// The starting positions of the tiles along an axis of `n` pixels.
+/// The starting positions of the tiles along an axis of `n` pixels. `tile` must
+/// be larger than `overlap` (a contract's tiling always is, see
+/// [`Contract::check`](crate::contract::Contract::check)); otherwise the stride
+/// would be zero or negative, so this panics instead of never returning.
 pub fn positions(n: usize, tile: usize, overlap: usize) -> Vec<usize> {
+    assert!(
+        tile > overlap,
+        "tiles of {tile} pixels can't overlap by {overlap}"
+    );
     if n <= tile {
         return vec![0];
     }
@@ -107,6 +114,13 @@ pub fn run(
     mut row: impl FnMut(usize, &[f32]),
 ) -> Result<(), InferenceError> {
     let Tiling { tile, overlap } = tiling;
+    // The contract's rule, checked here too: this is public, and a tiling that breaks
+    // it would never finish (a zero stride) or blend wrongly.
+    if tile == 0 || overlap * 2 >= tile {
+        return Err(InferenceError::Failed(format!(
+            "tiles of {tile} pixels overlapping by {overlap}: the overlap must be under half a tile"
+        )));
+    }
     let Frame {
         values: image,
         width,
@@ -273,6 +287,35 @@ mod tests {
             let p = positions(n, 64, 16);
             assert_eq!(*p.last().unwrap() + 64, n);
             assert!(p.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 48));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "can't overlap")]
+    fn positions_refuse_a_stride_of_zero() {
+        positions(100, 16, 16);
+    }
+
+    #[test]
+    fn a_tiling_against_the_contract_is_refused_not_run() {
+        let img = image(40, 40);
+        for (tile, overlap) in [(0, 0), (16, 8), (16, 16), (16, 20)] {
+            let r = run(
+                &mut Identity,
+                Frame {
+                    values: &img,
+                    width: 40,
+                    height: 40,
+                },
+                Tiling { tile, overlap },
+                Cancel::NEVER,
+                &mut |_, _| {},
+                |_, _| {},
+            );
+            assert!(
+                matches!(r, Err(InferenceError::Failed(_))),
+                "{tile}/{overlap}"
+            );
         }
     }
 

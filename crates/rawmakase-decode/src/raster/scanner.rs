@@ -267,7 +267,13 @@ mod dng {
             offsets.len() == counts.len(),
             "the strips don't match their sizes"
         );
-        let expected = width * height * channels * 2;
+        // Within usize after the size check above, but computed so it can't wrap if
+        // that check ever changes.
+        let expected = width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(channels))
+            .and_then(|n| n.checked_mul(2))
+            .context("the raw image's size overflows")?;
         anyhow::ensure!(
             counts.iter().sum::<u64>() == expected as u64,
             "the strips hold {} bytes, the image {expected}",
