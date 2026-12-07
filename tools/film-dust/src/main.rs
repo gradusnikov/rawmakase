@@ -599,7 +599,11 @@ fn overlay(
 fn save_atomic<I: SaveTo>(image: &I, path: &Path) -> Result<()> {
     let partial = npy::partial_path(path);
     image.save_to(&partial)?;
-    std::fs::File::open(&partial)?.sync_all()?;
+    // Synced through a writable handle: Windows flushes only a file opened for writing.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&partial)?
+        .sync_all()?;
     std::fs::rename(&partial, path).with_context(|| format!("{}", path.display()))
 }
 
@@ -732,8 +736,12 @@ fn heal(
         "max_coverage": max_coverage,
         "result": format!("{healed:?}"),
         "refused": matches!(healed, offline::Healed::Refused { .. }),
-        "space": "scanner linear samples / 65535, same orientation and grid as the input",
+        "space": match gain {
+            None => "scanner linear samples / 65535, same orientation and grid as the input",
+            Some(_) => "camera RGB, white balance divided out, times camera_gain, clipped to 1; same grid as the developed RAW",
+        },
         "camera_gain": gain,
+        "within_contract": gain.is_none(),
         "method": rawmakase_engine::develop::retouch::infrared::rendered(),
         "seconds": started.elapsed().as_secs_f32(),
     });

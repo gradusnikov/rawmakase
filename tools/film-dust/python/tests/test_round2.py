@@ -195,15 +195,19 @@ def test_an_unrecorded_folder_is_reused_only_for_its_own_raw(tmp_path, monkeypat
     assert synth_module.source_partition(tmp_path / "src" / "a__summer__IMG_1") is None
 
 
+class RandomSource:
+    """A picklable training source for DataLoader workers under any start method."""
+
+    def sample(self, rng, crop):
+        x = rng.random((crop, crop)).astype(np.float32)
+        return x, (x > 0.5).astype(np.uint8)
+
+
 def test_training_samples_are_reproducible_per_worker():
     torch = __import__("pytest").importorskip("torch")
     from film_dust import train
 
-    class Source:
-        def sample(self, rng, crop):
-            x = rng.random((crop, crop)).astype(np.float32)
-            return x, (x > 0.5).astype(np.uint8)
-    make = lambda: train.Samples({"s": Source()}, ["s"], np.array([1.0]), 7, 16, None)
+    make = lambda: train.Samples({"s": RandomSource()}, ["s"], np.array([1.0]), 7, 16, None)
     a = torch.utils.data.DataLoader(make(), batch_size=4, num_workers=2)
     b = torch.utils.data.DataLoader(make(), batch_size=4, num_workers=2)
     for (xa, ya), (xb, yb), _ in zip(a, b, range(3)):
@@ -230,3 +234,68 @@ def test_a_development_cut_off_mid_write_is_done_again(tmp_path, monkeypatch):
     record = develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
     assert record["a__IMG_1"]["partition"] == "train"
     assert synth.is_source(stale)
+
+
+def test_identical_camera_raws_stay_in_one_group(tmp_path):
+    from film_dust import inventory, split
+    for roll in ("a", "b", "c"):
+        (tmp_path / roll).mkdir()
+        (tmp_path / roll / "IMG_001.CR2").write_bytes(b"one negative")
+        (tmp_path / roll / f"IMG_{roll}.CR2").write_bytes(roll.encode() * 10)
+    frames = inventory.camera_inventory({r: tmp_path / r for r in ("a", "b", "c")})
+    manifest = inventory.merge({"frames": []}, frames)
+    result = split.make(manifest, tmp_path / "s.json", seed=0)
+    assert len({result["frames"][f"{r}/IMG_001"] for r in ("a", "b", "c")}) == 1
+
+
+def test_roll_names_are_checked(tmp_path):
+    import pytest
+    from film_dust import inventory
+    for bad in ("roll/", "/roll", "a//b", "../x", "a/./b", ""):
+        with pytest.raises(SystemExit):
+            inventory.check_roll(bad)
+    assert inventory.check_roll("E-Hasselblad/2025-06-27") == "E-Hasselblad/2025-06-27"
+    with pytest.raises(SystemExit):
+        inventory.merge({"frames": [{"id": "Roll/IMG_1"}]}, [{"id": "roll/IMG_1"}])
+    assert inventory.merge({"frames": [{"id": "x", "header": None}]}, [{"id": "y", "film_kind": "camera-bw"}])
+
+
+def test_an_offline_legacy_source_still_blocks_a_same_named_copy(tmp_path, monkeypatch):
+    for shoot in ("old", "copy"):
+        (tmp_path / shoot).mkdir()
+    (tmp_path / "copy" / "IMG_1.CR2").write_bytes(b"photo")
+    src = tmp_path / "src"
+    (src / "old__IMG_1").mkdir(parents=True)
+    np.save(src / "old__IMG_1" / "linear.npy", np.zeros((8, 8, 3), np.float32))
+    (src / "old__IMG_1" / "meta.json").write_text(json.dumps({"input": str(tmp_path / "gone" / "IMG_1.CR2")}))
+    (src / "sources.json").write_text(json.dumps({"old__IMG_1": "train"}))
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/copy=test"])
+    assert list(record) == ["old__IMG_1"]
+
+
+def test_prepare_redoes_outputs_made_from_another_file_or_thresholds(tmp_path, monkeypatch):
+    from film_dust import cli, native, registration
+    calls = []
+    scan = tmp_path / "scan.tif"
+    scan.write_bytes(b"scan one")
+    from film_dust.inventory import quick_digest
+
+    def fake_canonical(path, out, visible=False, camera=False):
+        calls.append(("canonical", str(path)))
+        out.mkdir(parents=True, exist_ok=True)
+        np.save(out / "intensity.npy", np.zeros((4, 4), np.float32))
+        (out / "meta.json").write_text(json.dumps({"input": str(path), "camera_gain": None}))
+    monkeypatch.setattr(native, "canonical", fake_canonical)
+    frame = {"id": "f", "path": str(scan), "digest": quick_digest(scan), "header": {}, "native": {"ok": True},
+             "usable_infrared": False}
+    inv = tmp_path / "inv.json"
+    inv.write_text(json.dumps({"frames": [frame]}))
+    run = lambda: cli.data_main(["prepare", "--inventory", str(inv), "--work", str(tmp_path / "w")])
+    run()
+    run()
+    assert len(calls) == 1, "an unchanged frame is not prepared again"
+    scan.write_bytes(b"scan two, replaced")
+    frame["digest"] = quick_digest(scan)
+    inv.write_text(json.dumps({"frames": [frame]}))
+    run()
+    assert len(calls) == 2, "a replaced file is prepared again"

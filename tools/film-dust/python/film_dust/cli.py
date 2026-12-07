@@ -21,6 +21,34 @@ from dataclasses import fields
 from pathlib import Path
 
 
+def adoptable(frame: dict, can: Path, ir: Path, reg: Path, wanted: dict) -> bool:
+    """Whether outputs prepared before stamps existed match `wanted`: the file still has
+    the digest the inventory recorded (so it is the file they were made from, wherever it
+    now lies), the canonical metadata was made in the same mode, and the infrared analysis
+    at the same thresholds."""
+    from .inventory import quick_digest
+    meta = complete(can / "meta.json")
+    if meta is None or not (can / "intensity.npy").exists() or (can / "intensity.npy").stat().st_size == 0:
+        return False
+    if ("camera_gain" in meta and meta["camera_gain"] is not None) != wanted["camera"]:
+        return False
+    try:
+        if quick_digest(Path(frame["path"])) != wanted["digest"]:
+            return False
+    except OSError:
+        return False
+    if wanted["ir"] is not None:
+        ir_meta = complete(ir / "meta.json")
+        if ir_meta is None or complete(reg / "registration.json") is None:
+            return False
+        # The native analysis records its thresholds as f32: equal within f32 rounding.
+        t = ir_meta.get("ir_analysis", {}).get("thresholds", {})
+        for key, value in zip(("strict", "candidate"), wanted["ir"]):
+            if t.get(key) is None or abs(t[key] - value) > 1e-6:
+                return False
+    return True
+
+
 def complete(meta: Path) -> dict | None:
     """The JSON at `meta` when it was written whole, else `None` (missing, empty or cut
     off: an output whose run stopped before it finished)."""
@@ -98,7 +126,14 @@ def data_main(argv=None):
         print(json.dumps(manifest["summary"], indent=2))
     elif a.command == "inventory-camera":
         from . import inventory
-        folders = dict(item.split("=", 1) for item in a.roll)
+        folders = {}
+        for item in a.roll:
+            name, _, folder = item.partition("=")
+            if not folder:
+                raise SystemExit(f"{item}: expected NAME=FOLDER")
+            if name in folders:
+                raise SystemExit(f"roll {name!r} is given twice")
+            folders[inventory.check_roll(name)] = folder
         frames = inventory.camera_inventory({k: Path(v) for k, v in folders.items()}, a.kind)
         manifest = inventory.merge(json.loads(a.inventory.read_text()), frames)
         inventory.write(manifest, a.inventory)
@@ -113,16 +148,24 @@ def data_main(argv=None):
                 print(f"{frame['id']}: skipped: {frame.get('native', {}).get('error') or frame.get('error')}")
                 continue
             can, ir, reg = (a.work / k / frame["id"] for k in ("canonical", "ir", "registration"))
-            if complete(can / "meta.json") is not None and (can / "intensity.npy").stat().st_size > 0 \
-                    and (not frame.get("usable_infrared") or complete(reg / "registration.json") is not None):
-                continue  # already prepared
-            native.canonical(Path(frame["path"]), can, camera=bool(frame.get("native", {}).get("camera")))
+            camera = bool(frame.get("native", {}).get("camera"))
+            wanted = {"digest": frame.get("digest"), "camera": camera,
+                      "ir": [a.strict, a.candidate] if frame.get("usable_infrared") else None}
+            stamp = can / "prepared.json"
+            if complete(stamp) == wanted:
+                continue  # prepared from this file, in this mode, at these thresholds
+            if complete(stamp) is None and adoptable(frame, can, ir, reg, wanted):
+                stamp.write_text(json.dumps(wanted) + "\n")
+                continue
+            stamp.unlink(missing_ok=True)
+            native.canonical(Path(frame["path"]), can, camera=camera)
             if frame.get("usable_infrared"):
                 native.ir_analysis(Path(frame["path"]), ir, a.strict, a.candidate)
                 rep = registration.check(can, ir, reg)
                 print(f"{frame['id']}: shift {rep['shift']} from {rep['measured_windows']} windows")
             else:
                 print(f"{frame['id']}: canonical only (no usable infrared)")
+            stamp.write_text(json.dumps(wanted) + "\n")
     elif a.command == "split":
         from . import split
         manifest = json.loads(a.inventory.read_text())
@@ -182,12 +225,15 @@ def data_main(argv=None):
         def content_of(name: str, entry: dict) -> str | None:
             if entry.get("content"):
                 return entry["content"]
-            meta = a.out / name / "meta.json"
-            source = json.loads(meta.read_text()).get("input") if meta.exists() else None
+            source = (complete(a.out / name / "meta.json") or {}).get("input")
             return quick_digest(Path(source)) if source and Path(source).exists() else None
         for name, entry in record.items():
-            entry.setdefault("content", content_of(name, entry))
+            entry["content"] = content_of(name, entry)
         seen = {entry["content"]: name for name, entry in record.items() if entry.get("content")}
+        # Older sources whose content can't be established (their RAW is offline): any
+        # RAW with the same file name might be a copy of one, so it is skipped rather
+        # than allowed into another partition.
+        unresolved = {entry["frame"]: name for name, entry in record.items() if not entry.get("content")}
         plan = []
         for item in a.assign:
             folder, part = item.rsplit("=", 1)
@@ -200,6 +246,9 @@ def data_main(argv=None):
             for raw in raws:
                 name = f"{shoot}__{raw.stem}"
                 content = quick_digest(raw)
+                if raw.stem in unresolved and unresolved[raw.stem] != name:
+                    print(f"{raw}: skipped, may be a copy of {unresolved[raw.stem]}, whose RAW is offline")
+                    continue
                 if content in seen and seen[content] != name:
                     print(f"{raw}: skipped, same frame as {seen[content]}")
                     continue

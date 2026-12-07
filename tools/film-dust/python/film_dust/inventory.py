@@ -12,7 +12,7 @@ import datetime as dt
 import hashlib
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import numpy as np
 import tifffile
@@ -195,6 +195,7 @@ def inventory(root: Path, duplicate_bits: int = 12, use_native: bool = True,
         entry["linear_declared"] = film.get("HDRScan") == "Yes" and film.get("Gamma") == "1" and not h["icc_profile"]
         entry["usable_infrared"] = bool(entry.get("native", {}).get("infrared"))
         entries.append(entry)
+    link_exact_duplicates([e for e in entries if e.get("header")])
     # Rescans: frames whose previews hash within `duplicate_bits` of each other.
     for i, a in enumerate(entries):
         a.setdefault("possible_duplicates", [])
@@ -231,6 +232,34 @@ def write(manifest: dict, out: Path) -> None:
 CAMERA_SUFFIXES = (".cr2", ".cr3", ".nef", ".arw", ".raf")
 
 
+ROLL_SEGMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.\-]*")
+
+
+def check_roll(name: str) -> str:
+    """`name` if it is a relative roll name of plain segments (`E-Hasselblad/2025-06-27`):
+    no empty, `.` or `..` segment, no leading or trailing slash, so two names never
+    resolve to one output folder."""
+    parts = name.split("/")
+    if not name or any(not ROLL_SEGMENT.fullmatch(p) or p in (".", "..") or p.endswith(".") for p in parts):
+        raise SystemExit(f"{name!r} is not a roll name: use plain folder-like segments separated by single slashes")
+    return name
+
+
+def link_exact_duplicates(frames: list[dict]) -> None:
+    """Marks frames whose files have the same digest as possible duplicates of each
+    other, so a split keeps byte-identical copies in one group."""
+    by_digest: dict[str, list[dict]] = {}
+    for f in frames:
+        if f.get("digest"):
+            by_digest.setdefault(f["digest"], []).append(f)
+    for same in by_digest.values():
+        for f in same:
+            dups = f.setdefault("possible_duplicates", [])
+            for g in same:
+                if g is not f and g["id"] not in dups:
+                    dups.append(g["id"])
+
+
 def camera_inventory(folders: dict[str, Path], kind: str = "camera-bw") -> list[dict]:
     """Negatives digitized with a camera, one roll per folder: `folders` maps a roll name
     (unique, e.g. `E-Hasselblad/2025-06-27`) to its folder. Their RAWs aren't scanner
@@ -238,6 +267,7 @@ def camera_inventory(folders: dict[str, Path], kind: str = "camera-bw") -> list[
     `--camera` path; nothing here opens them. Frame ids are `<roll>/<file stem>`."""
     entries = []
     for roll, folder in sorted(folders.items()):
+        check_roll(roll)
         raws = sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in CAMERA_SUFFIXES and p.is_file())
         stems = [r.stem for r in raws]
         if len(stems) != len(set(stems)):
@@ -255,15 +285,22 @@ def camera_inventory(folders: dict[str, Path], kind: str = "camera-bw") -> list[
 
 def merge(manifest: dict, frames: list[dict]) -> dict:
     """`manifest` with `frames` added; an id already present is an error."""
-    ids = {f["id"] for f in manifest["frames"]}
-    clash = sorted(ids & {f["id"] for f in frames})
-    if clash:
-        raise SystemExit(f"frames already in the inventory: {clash[:5]}")
+    # Ids are compared as the folders they become, case-folded: two that resolve to one
+    # output folder would share its tensors.
+    key = lambda fid: str(PurePosixPath(fid)).casefold()
+    ids = {key(f["id"]) for f in manifest["frames"]}
+    seen_new: set[str] = set()
+    for f in frames:
+        k = key(f["id"])
+        if k in ids or k in seen_new:
+            raise SystemExit(f"frame {f['id']!r} is already in the inventory (or twice in this import)")
+        seen_new.add(k)
     out = dict(manifest)
     out["frames"] = sorted(manifest["frames"] + frames, key=lambda f: f["id"])
+    link_exact_duplicates(out["frames"])
     out["count"] = len(out["frames"])
     out["summary"] = dict(manifest.get("summary", {}))
-    out["summary"]["film_kinds"] = {k: sum(f.get("film_kind") == k for f in out["frames"])
-                                    for k in sorted({f.get("film_kind") for f in out["frames"]})}
+    out["summary"]["film_kinds"] = {k: sum((f.get("film_kind") or "unknown") == k for f in out["frames"])
+                                    for k in sorted({f.get("film_kind") or "unknown" for f in out["frames"]})}
     out["summary"]["rolls"] = sorted({f["roll"] for f in out["frames"] if f.get("roll")})
     return out
