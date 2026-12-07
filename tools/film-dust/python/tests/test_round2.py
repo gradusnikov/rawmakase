@@ -299,3 +299,15 @@ def test_prepare_redoes_outputs_made_from_another_file_or_thresholds(tmp_path, m
     inv.write_text(json.dumps({"frames": [frame]}))
     run()
     assert len(calls) == 2, "a replaced file is prepared again"
+
+
+def test_a_recorded_source_cut_off_mid_write_is_redone_under_its_name(tmp_path, monkeypatch):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "IMG_1.CR2").write_bytes(b"photo")
+    src = tmp_path / "src"
+    (src / "a__IMG_1").mkdir(parents=True)
+    for f in ("linear.npy", "meta.json"):
+        (src / "a__IMG_1" / f).write_bytes(b"")
+    (src / "sources.json").write_text(json.dumps({"a__IMG_1": {"partition": "train", "frame": "IMG_1", "shoot": "a"}}))
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
+    assert record["a__IMG_1"]["content"] and synth.is_source(src / "a__IMG_1")

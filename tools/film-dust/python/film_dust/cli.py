@@ -254,7 +254,11 @@ def data_main(argv=None):
                     continue
                 seen[content] = name
                 known = record.get(name)
-                if known and (known.get("content"), known["shoot"]) != (content, shoot):
+                # An entry whose content couldn't be established (its development was cut
+                # off) is this RAW when its frame and shoot match: it is simply redone.
+                same = known and known["shoot"] == shoot and (
+                    known.get("content") == content or (not known.get("content") and known["frame"] == raw.stem))
+                if known and not same:
                     raise SystemExit(f"{raw} would be developed as {name}, which is already frame "
                                      f"{known['frame']} of shoot {known['shoot']}. Nothing was developed.")
                 if any(n == name and r != raw for r, n, *_ in plan):
