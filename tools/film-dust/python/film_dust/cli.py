@@ -22,13 +22,21 @@ from pathlib import Path
 
 
 def adoptable(frame: dict, can: Path, ir: Path, reg: Path, wanted: dict) -> bool:
-    """Whether outputs prepared before stamps existed match `wanted`: the file still has
-    the digest the inventory recorded (so it is the file they were made from, wherever it
-    now lies), the canonical metadata was made in the same mode, and the infrared analysis
-    at the same thresholds."""
+    """Whether outputs prepared before stamps existed can be shown to come from this
+    frame's file as it is now: their own metadata names this path, the file hasn't been
+    modified since they were written, it still has the digest the inventory recorded,
+    the canonical metadata was made in the same mode, and the infrared analysis at the
+    same thresholds. Anything less (a moved or replaced file) is prepared again."""
     from .inventory import quick_digest
     meta = complete(can / "meta.json")
     if meta is None or not (can / "intensity.npy").exists() or (can / "intensity.npy").stat().st_size == 0:
+        return False
+    if meta.get("input") != frame["path"]:
+        return False
+    try:
+        if Path(frame["path"]).stat().st_mtime > (can / "meta.json").stat().st_mtime:
+            return False
+    except OSError:
         return False
     if ("camera_gain" in meta and meta["camera_gain"] is not None) != wanted["camera"]:
         return False
@@ -154,10 +162,13 @@ def data_main(argv=None):
             stamp = can / "prepared.json"
             if complete(stamp) == wanted:
                 continue  # prepared from this file, in this mode, at these thresholds
-            if complete(stamp) is None and adoptable(frame, can, ir, reg, wanted):
+            if not stamp.exists() and adoptable(frame, can, ir, reg, wanted):
                 stamp.write_text(json.dumps(wanted) + "\n")
                 continue
-            stamp.unlink(missing_ok=True)
+            # Marked as being refreshed, not removed: if this attempt fails, what is left
+            # is never mistaken for older outputs to adopt.
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            stamp.write_text(json.dumps({"state": "refreshing"}) + "\n")
             native.canonical(Path(frame["path"]), can, camera=camera)
             if frame.get("usable_infrared"):
                 native.ir_analysis(Path(frame["path"]), ir, a.strict, a.candidate)
@@ -228,12 +239,17 @@ def data_main(argv=None):
             source = (complete(a.out / name / "meta.json") or {}).get("input")
             return quick_digest(Path(source)) if source and Path(source).exists() else None
         for name, entry in record.items():
-            entry["content"] = content_of(name, entry)
+            if entry.get("content_source") != "developed":
+                # Hashed now, from whatever lies at the recorded path: evidence, not proof,
+                # of the bytes developed then.
+                entry["content"] = entry.get("content") or content_of(name, entry)
+                entry["content_source"] = "migrated"
         seen = {entry["content"]: name for name, entry in record.items() if entry.get("content")}
-        # Older sources whose content can't be established (their RAW is offline): any
-        # RAW with the same file name might be a copy of one, so it is skipped rather
-        # than allowed into another partition.
-        unresolved = {entry["frame"]: name for name, entry in record.items() if not entry.get("content")}
+        # Sources whose content wasn't recorded when they were developed (older records,
+        # or a RAW now offline or replaced): any RAW with the same file name might be a
+        # copy of one, so it is skipped rather than allowed into another partition.
+        unresolved = {entry["frame"]: name for name, entry in record.items()
+                      if entry.get("content_source") != "developed"}
         plan = []
         for item in a.assign:
             folder, part = item.rsplit("=", 1)
@@ -291,7 +307,8 @@ def data_main(argv=None):
                     shutil.rmtree(a.out / name, ignore_errors=True)
                     print(f"{raw}: {e}")
                     continue
-            record[name] = {"partition": part, "frame": raw.stem, "shoot": shoot, "content": content}
+            record[name] = {"partition": part, "frame": raw.stem, "shoot": shoot, "content": content,
+                            "content_source": "developed"}
             synth.write_sources_record(a.out, record)
         counts = {p: sum(e["partition"] == p for e in record.values()) for p in ("train", "validation", "test")}
         print(json.dumps(counts))

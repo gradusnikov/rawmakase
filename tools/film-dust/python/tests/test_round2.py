@@ -311,3 +311,47 @@ def test_a_recorded_source_cut_off_mid_write_is_redone_under_its_name(tmp_path, 
     (src / "sources.json").write_text(json.dumps({"a__IMG_1": {"partition": "train", "frame": "IMG_1", "shoot": "a"}}))
     record = develop(tmp_path, monkeypatch, [f"{tmp_path}/a=train"])
     assert record["a__IMG_1"]["content"] and synth.is_source(src / "a__IMG_1")
+
+
+def test_a_failed_refresh_is_never_adopted(tmp_path, monkeypatch):
+    import pytest
+    from film_dust import cli, native
+    from film_dust.inventory import quick_digest
+    scan = tmp_path / "scan.tif"
+    scan.write_bytes(b"old scan")
+    fail = {"now": False}
+
+    def fake_canonical(path, out, visible=False, camera=False):
+        if fail["now"]:
+            raise RuntimeError("transient")
+        out.mkdir(parents=True, exist_ok=True)
+        np.save(out / "intensity.npy", np.full((4, 4), len(Path(path).read_bytes()), np.float32))
+        (out / "meta.json").write_text(json.dumps({"input": str(path), "camera_gain": None}))
+    monkeypatch.setattr(native, "canonical", fake_canonical)
+    inv = tmp_path / "inv.json"
+    frame = lambda: {"id": "f", "path": str(scan), "digest": quick_digest(scan), "header": {}, "native": {"ok": True}}
+    run = lambda: cli.data_main(["prepare", "--inventory", str(inv), "--work", str(tmp_path / "w")])
+    inv.write_text(json.dumps({"frames": [frame()]}))
+    run()
+    scan.write_bytes(b"a replacement scan")
+    inv.write_text(json.dumps({"frames": [frame()]}))
+    fail["now"] = True
+    with pytest.raises(RuntimeError):
+        run()
+    fail["now"] = False
+    run()
+    assert np.load(tmp_path / "w" / "canonical" / "f" / "intensity.npy")[0, 0] == len(b"a replacement scan")
+
+
+def test_a_migrated_source_still_blocks_a_same_named_copy_after_its_raw_is_replaced(tmp_path, monkeypatch):
+    for shoot in ("old", "copy"):
+        (tmp_path / shoot).mkdir()
+    (tmp_path / "old" / "IMG_1.CR2").write_bytes(b"photo B now at the old path")
+    (tmp_path / "copy" / "IMG_1.CR2").write_bytes(b"photo A")
+    src = tmp_path / "src"
+    (src / "old__IMG_1").mkdir(parents=True)
+    np.save(src / "old__IMG_1" / "linear.npy", np.zeros((8, 8, 3), np.float32))
+    (src / "old__IMG_1" / "meta.json").write_text(json.dumps({"input": str(tmp_path / "old" / "IMG_1.CR2")}))
+    (src / "sources.json").write_text(json.dumps({"old__IMG_1": "train"}))
+    record = develop(tmp_path, monkeypatch, [f"{tmp_path}/copy=test"])
+    assert list(record) == ["old__IMG_1"]
