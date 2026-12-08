@@ -2,6 +2,7 @@
 import os
 
 import numpy as np
+from scipy import ndimage
 import pytest
 
 from film_dust import irdust
@@ -84,3 +85,22 @@ def test_a_diagonal_strand_is_one_sham_observation(monkeypatch):
         req[20 + k, 20 + k] = True
     rows = irdust.sham(crop, req)
     assert len(rows) == 1 and rows[0]["shapes"] >= 1 and rows[0]["pixels"] > 15
+
+
+@needs_native
+def test_extraction_keeps_isolated_calibrated_dust_on_flat_film(monkeypatch):
+    if not os.environ.get("FILM_DUST_BIN"):
+        monkeypatch.setenv("FILM_DUST_BIN", os.path.join(os.path.dirname(__file__), "../../../../target/release/film-dust"))
+    rng = np.random.default_rng(3)
+    crop = (0.35 * np.exp(rng.normal(0, 0.03, (irdust.CROP, irdust.CROP))))[..., None] * np.array([1.0, 0.9, 0.8])
+    att = np.zeros((irdust.CROP, irdust.CROP))
+    yy, xx = np.mgrid[:irdust.CROP, :irdust.CROP]
+    att[np.hypot(yy - 200, xx - 200) < 6] = 0.7
+    att[np.hypot(yy - 200, xx - 223) < 3] = 0.7          # a separate region a few pixels away: neither is isolated
+    att[np.hypot(yy - 380, xx - 300) < 5] = 0.6
+    damaged = crop * (1 - att[..., None])
+    request = ndimage.binary_dilation(att > 0, iterations=2)
+    found, outcome = irdust.extract_crop(damaged, request, {"mid/flat": 0.14})
+    assert len(found) == 1                              # the isolated one only
+    f = found[0]
+    assert f["level"] == "mid" and f["trusted_px"] > 40 and abs(f["peak"] - 0.6) < 0.15

@@ -233,6 +233,49 @@ def clean_boxes(candidates: np.ndarray, film: tuple[int, int, int, int], rng: np
     return out
 
 
+EXTRACTOR_VERSION = 1
+
+
+def extract_crop(crop: np.ndarray, request: np.ndarray, thresholds: dict, isolation: int = 10) -> tuple[list[dict], dict]:
+    """Candidate dust from one crop: heals the request (registered infrared candidates) as the
+    calibration did, reads the attenuation, and keeps each healed region that is a usable,
+    calibrated exemplar: a flat background (where the thresholds hold well), an all-donor
+    healing of the crop (nothing diffused or left unhealed), apart from other regions and the
+    crop's edge, and attenuation above its stratum's threshold. Each keeps its soft attenuation
+    (clipped at 0) inside the region, and apart, its trusted support (above the threshold)."""
+    healed, repaired, outcome = heal_crop(crop, request)
+    a, valid = estimate(crop, healed)
+    lab, n = ndimage.label(repaired)
+    out = []
+    if outcome.get("diffused") or outcome.get("unhealed_pixels") or outcome.get("refused"):
+        return out, outcome
+    h, w = request.shape
+    for k in range(1, n + 1):
+        unit = lab == k
+        ys, xs = np.nonzero(unit)
+        if ys.min() < isolation or xs.min() < isolation or ys.max() >= h - isolation or xs.max() >= w - isolation:
+            continue
+        ring = ndimage.binary_dilation(unit, iterations=isolation) & ~unit
+        if (lab[ring] > 0).any():
+            continue
+        level, texture = strata(crop, unit)
+        key = f"{level}/{texture}"
+        if texture != "flat" or key not in thresholds:
+            continue
+        t = thresholds[key]
+        av = np.where(unit & valid, np.nan_to_num(a), 0.0)
+        trusted = av >= t
+        if trusted.sum() < 4:
+            continue
+        y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+        out.append({"level": level, "texture": texture, "threshold": t, "box": [int(x0), int(y0), int(x1), int(y1)],
+                    "attenuation": np.clip(av[y0:y1, x0:x1], 0, 1).astype(np.float32),
+                    "trusted": trusted[y0:y1, x0:x1], "peak": float(av.max()),
+                    "trusted_px": int(trusted.sum()), "unit_px": int(unit.sum()),
+                    "healed": healed[y0:y1, x0:x1].astype(np.float32)})
+    return out, outcome
+
+
 def write(path: Path, doc: dict) -> None:
     import os
     tmp = path.with_name(path.name + ".partial")
