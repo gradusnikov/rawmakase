@@ -136,7 +136,18 @@ def group_intervals(rows: list[dict], seed: int = 0, draws: int = 2000) -> dict 
 
 
 def evaluate(regions_path: Path, annotations: Path, split_path: Path, predictions: Path | None,
-             canonical: Path | None, threshold: float, halo: int, tolerance: float, partial: bool = False) -> dict:
+             canonical: Path | None, threshold: float, halo: int, tolerance: float, partial: bool = False,
+             operating_point: Path | None = None) -> dict:
+    """Scores predictions (or the DoG baseline from `canonical`) on the reviewed regions. With an
+    `operating_point` (frozen JSON), the predictions are the operating point's detections: its
+    threshold and component filter, applied with context around each region (the filter needs
+    the frame's `canonical` intensity), and `threshold` is unused."""
+    op = None
+    if operating_point is not None:
+        from . import operating
+        op = operating.load(operating_point)
+        if predictions is None or canonical is None:
+            raise SystemExit("an operating point needs --predictions and --canonical")
     from .crops import review_status
     regions = json.loads(regions_path.read_text())
     if annotations.resolve() != (regions_path.parent / "annotations").resolve():
@@ -157,16 +168,30 @@ def evaluate(regions_path: Path, annotations: Path, split_path: Path, prediction
         if r["frame"] not in cache:
             if predictions is not None:
                 cache = {r["frame"]: read_confidence(predictions, r["frame"])}
+            elif op is not None:
+                raise SystemExit("an operating point needs --predictions")
             else:
                 cache = {r["frame"]: dog_baseline(np.load(canonical / r["frame"] / "intensity.npy"))}
         conf = cache[r["frame"]]
         s = r["size"]
-        crop = np.asarray(conf[r["y"]:r["y"] + s, r["x"]:r["x"] + s], np.float32)
-        row = score_region(ann, crop, threshold, halo, tolerance)
+        if op is not None:
+            from . import operating
+            m = operating.MARGIN
+            y0, x0 = max(r["y"] - m, 0), max(r["x"] - m, 0)
+            c = np.asarray(conf[y0:r["y"] + s + m, x0:r["x"] + s + m], np.float32)
+            image = np.asarray(np.load(canonical / r["frame"] / "intensity.npy", mmap_mode="r")[y0:r["y"] + s + m, x0:r["x"] + s + m], np.float32)
+            keep = operating.detections(c, image, op)
+            crop = keep[r["y"] - y0:r["y"] - y0 + s, r["x"] - x0:r["x"] - x0 + s].astype(np.float32)
+            row = score_region(ann, crop, 0.5, halo, tolerance)
+        else:
+            crop = np.asarray(conf[r["y"]:r["y"] + s, r["x"]:r["x"] + s], np.float32)
+            row = score_region(ann, crop, threshold, halo, tolerance)
         row.update({"region": r["id"], "frame": r["frame"], "group": group_of.get(r["frame"], r["frame"]),
                     "stratum": r["stratum"]})
         rows.append(row)
-    report = {"threshold": threshold, "halo": halo, "tolerance": tolerance, "coverage": coverage, "partial": partial,
+    report = {"threshold": op.threshold if op else threshold, "halo": halo, "tolerance": tolerance,
+              "operating_point": __import__("dataclasses").asdict(op) if op else None,
+              "coverage": coverage, "partial": partial,
               "not_scored": {s: v for s, v in states.items() if s != "reviewed" and v},
               "source": str(predictions) if predictions else "dog-baseline",
               "overall": summarize(rows) if rows else None,
@@ -192,10 +217,13 @@ def main(argv=None):
     p.add_argument("--tolerance", type=float, default=3.0)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--partial", action="store_true", help="score only the reviewed regions (reported as partial)")
+    p.add_argument("--operating-point", type=Path,
+                   help="a frozen operating point (`operating.freeze`): its threshold and component filter")
+    p.add_argument("--canonical", type=Path, help="canonical root, for an operating point's filter")
     a = p.parse_args(argv)
     if (a.predictions is None) == (a.baseline is None):
         p.error("give --predictions or --baseline")
-    report = evaluate(a.regions, a.annotations, a.split, a.predictions, a.baseline, a.threshold, a.halo, a.tolerance,
-                      a.partial)
+    report = evaluate(a.regions, a.annotations, a.split, a.predictions, a.baseline or a.canonical, a.threshold, a.halo,
+                      a.tolerance, a.partial, a.operating_point)
     a.out.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["overall"], indent=2))
