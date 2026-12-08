@@ -76,6 +76,10 @@ def data_main(argv=None):
     s = sub.add_parser("eyes-regions", help="annotation regions around the picked eyes, to paint in `annotate`")
     s.add_argument("--work", type=Path, required=True)
     s.add_argument("--partition", choices=("validation", "test"), default="validation")
+    s = sub.add_parser("compare", help="whole frames before and after a model's repair (a page on 127.0.0.1)")
+    s.add_argument("--work", type=Path, required=True)
+    s.add_argument("--partition", choices=("validation", "test", "train"), default="validation")
+    s.add_argument("--port", type=int, default=8770)
     s = sub.add_parser("annotate", help="local annotation tool for the fixed regions (a page on 127.0.0.1)")
     s.add_argument("--work", type=Path, required=True)
     s.add_argument("--partition", choices=("validation", "test", "eyes-validation", "eyes-test"), required=True)
@@ -220,6 +224,9 @@ def data_main(argv=None):
         else:
             result = crops.make(split_doc, a.work / "canonical", a.work / "regions" / a.partition, a.partition, a.seed)
             print(f"{len(result['regions'])} regions")
+    elif a.command == "compare":
+        from . import compare
+        compare.serve(a.work, a.partition, a.port)
     elif a.command == "eyes-pick":
         from . import eyepick
         eyepick.serve(a.work, a.partition, a.port)
