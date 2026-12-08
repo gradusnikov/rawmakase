@@ -161,3 +161,35 @@ def test_the_default_rule_is_unchanged(tmp_path):
         a = synth.load_source(src, np.random.default_rng(k), 64)
         b = synth.load_source(src, np.random.default_rng(k), 64, synth.SynthConfig())
         assert (a is None and b is None) or np.array_equal(a, b)
+
+
+@needs_native
+def test_a_nonconvex_highlight_is_kept_not_just_its_centre(tmp_path):
+    import pytest
+    from dataclasses import replace
+    from film_dust import synth as s
+
+    def source(name, top):
+        d = tmp_path / name
+        d.mkdir()
+        lin = np.full((640, 640, 3), 0.1, np.float32)
+        clipped = np.zeros((640, 640), bool)
+        clipped[top:top + 4, top:top + 45] = True
+        clipped[top:top + 45, top:top + 4] = True          # an L: its centre of mass lies outside it
+        lin[clipped] = 1.0
+        np.save(d / "linear.npy", lin)
+        np.save(d / "clipped.npy", clipped)
+        return d, clipped
+
+    cfg = replace(s.SynthConfig(size=512, zero_defect_share=1.0, zero_grain_share=1.0), clipped_highlights="small",
+                  highlight_share=1.0)
+    corner, clipped = source("shoot__corner", 20)
+    (y, x), = s.small_highlights(corner, 400)
+    assert clipped[y, x]                                    # an anchor on the highlight itself
+    with pytest.raises(RuntimeError):                       # it can't lie inside the kept part: refused
+        s.generate(0, 71, cfg, [corner], None, "validation")
+    inner, _ = source("shoot__inner", 100)
+    out = s.generate(0, 71, cfg, [inner], None, "validation")
+    hy, hx = out["meta"]["highlight"]
+    # In the kept sample: dense on the negative, so among its lowest transmissions.
+    assert out["clean"][hy, hx] <= np.percentile(out["clean"], 0.5)

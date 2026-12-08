@@ -153,16 +153,24 @@ _HIGHLIGHTS: dict = {}
 
 
 def small_highlights(path: Path, limit: int) -> np.ndarray:
-    """The centres (y, x) of a developed source's clipped clusters of at most `limit` pixels
-    (8-connected), cached per process."""
+    """One member pixel (y, x) of each of a developed source's clipped clusters of at most
+    `limit` pixels (8-connected): the one nearest the cluster's centre, so it is always part
+    of the highlight however the cluster is shaped. Cached per process."""
     key = (str(path), limit)
     if key not in _HIGHLIGHTS:
         clipped = np.asarray(np.load(path / "clipped.npy", mmap_mode="r"), bool)
         lab, n = ndimage.label(clipped, np.ones((3, 3), bool))
         sizes = np.bincount(lab.ravel())[1:]
         keep = np.nonzero(sizes <= limit)[0] + 1
-        _HIGHLIGHTS[key] = (np.array(ndimage.center_of_mass(clipped, lab, keep)).reshape(-1, 2).astype(int)
-                            if len(keep) else np.zeros((0, 2), int))
+        anchors = []
+        objects = ndimage.find_objects(lab)
+        for k in keep:
+            sl = objects[k - 1]
+            ys, xs = np.nonzero(lab[sl] == k)
+            cy, cx = ys.mean(), xs.mean()
+            i = int(np.argmin((ys - cy) ** 2 + (xs - cx) ** 2))
+            anchors.append((ys[i] + sl[0].start, xs[i] + sl[1].start))
+        _HIGHLIGHTS[key] = np.array(anchors, int).reshape(-1, 2)
     return _HIGHLIGHTS[key]
 
 
