@@ -108,7 +108,7 @@ def _source(tmp_path, clipped_blobs):
     return d
 
 
-def test_small_clipped_highlights_are_accepted_and_sought_only_when_asked(tmp_path):
+def test_small_clipped_highlights_are_accepted_only_when_asked(tmp_path):
     from dataclasses import replace
     import pytest
     src = _source(tmp_path, [(60, 60, 2), (220, 220, 40)])     # a catchlight and a big blown sky
@@ -117,16 +117,42 @@ def test_small_clipped_highlights_are_accepted_and_sought_only_when_asked(tmp_pa
     small = replace(base, clipped_highlights="small")
     assert synth.acceptable(np.load(src / "clipped.npy")[40:100, 40:100], small)
     assert not synth.acceptable(np.load(src / "clipped.npy")[180:260, 180:260], small)   # too big
-    sought = replace(small, highlight_share=1.0)
-    centres = synth.small_highlights(src, sought.max_clipped_cluster)
+    centres = synth.small_highlights(src, small.max_clipped_cluster)
     assert len(centres) == 1 and abs(centres[0][0] - 60) <= 1
-    hits = 0
-    for k in range(20):
-        crop = synth.load_source(src, np.random.default_rng(k), 64, sought)
-        hits += crop is not None and crop.max() >= 0.8 * crop.max() and (crop >= crop.max() * 0.999).sum() >= 5
-    assert hits >= 15                                           # the catchlight is in the crop, kept whole
     with pytest.raises(SystemExit):
         synth.validate(replace(base, highlight_share=0.5))      # needs "small"
+
+
+def test_a_highlight_crop_keeps_its_highlight_inside_the_margin(tmp_path):
+    from dataclasses import replace
+    src = _source(tmp_path, [(20, 280, 2)])                      # near the source's corner
+    cfg = replace(synth.SynthConfig(), clipped_highlights="small")
+    for k in range(20):
+        got = synth.load_highlight(src, np.random.default_rng(k), 128, cfg, 30)
+        if got is None:
+            continue
+        scene, (y, x) = got
+        assert 30 <= y < 98 and 30 <= x < 98
+        assert scene[y, x] >= np.percentile(scene, 99.9)
+
+
+@needs_native
+def test_highlight_samples_are_strict_and_recorded(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import pytest
+    from film_dust import synth as s
+    good = _source(tmp_path, [(150, 150, 2)])
+    plain = tmp_path / "plain__frame"
+    plain.mkdir()
+    np.save(plain / "linear.npy", np.full((300, 300, 3), 0.3, np.float32))
+    np.save(plain / "clipped.npy", np.zeros((300, 300), bool))
+    cfg = replace(s.SynthConfig(size=96, zero_defect_share=1.0), clipped_highlights="small", highlight_share=1.0)
+    for i in range(4):
+        out = s.generate(i, 3, cfg, [plain, good], None, "train")
+        y, x = out["meta"]["highlight"]
+        assert out["meta"]["source"] == good.name and 0 <= y < 96 and 0 <= x < 96
+    with pytest.raises(RuntimeError):
+        s.generate(0, 3, cfg, [plain], None, "train")             # none can be had: refuse, don't fall back
 
 
 def test_the_default_rule_is_unchanged(tmp_path):

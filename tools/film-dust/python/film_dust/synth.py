@@ -180,6 +180,44 @@ def acceptable(clipped_crop: np.ndarray, cfg: "SynthConfig | None") -> bool:
     return int(np.bincount(lab.ravel())[1:].max()) <= cfg.max_clipped_cluster
 
 
+def _develop(img, clipped, y0: int, x0: int, size: int, rng: np.random.Generator) -> np.ndarray:
+    """A developed source's crop mixed to grey with random weights, isolated hot pixels
+    replaced by their neighbourhood's median (never pixels of a clipped highlight: those are
+    real glints), scaled so its 99th percentile is 0.8."""
+    rgb = np.asarray(img[y0:y0 + size, x0:x0 + size], np.float64)
+    grey = rgb @ rng.dirichlet([2.0, 2.0, 2.0])
+    med = ndimage.median_filter(grey, 3)
+    hot = grey > 4 * med + 1e-4
+    if clipped is not None:
+        hot &= ~ndimage.binary_dilation(np.asarray(clipped[y0:y0 + size, x0:x0 + size], bool))
+    grey[hot] = med[hot]
+    return np.clip(grey / max(np.percentile(grey, 99), 1e-6) * 0.8, 1e-4, None)
+
+
+def load_highlight(path: Path, rng: np.random.Generator, size: int, cfg: "SynthConfig", margin: int):
+    """A `size` crop of a developed source placed so that one of its small clipped
+    highlights lies at least `margin` pixels inside the crop (inside the part a sample
+    keeps), with the crop's clipping acceptable under `cfg`: (scene, (y, x) of the
+    highlight in the crop); None when the source has no such highlight or no such crop."""
+    if not (path.is_dir() and (path / "clipped.npy").exists()):
+        return None
+    centres = small_highlights(path, cfg.max_clipped_cluster)
+    if not len(centres) or size <= 2 * margin:
+        return None
+    img = np.load(path / "linear.npy", mmap_mode="r")
+    clipped = np.load(path / "clipped.npy", mmap_mode="r")
+    h, wd = img.shape[:2]
+    for _ in range(20):
+        cy, cx = (int(v) for v in centres[int(rng.integers(len(centres)))])
+        y0 = int(np.clip(cy - rng.integers(margin, size - margin), 0, h - size))
+        x0 = int(np.clip(cx - rng.integers(margin, size - margin), 0, wd - size))
+        if not (margin <= cy - y0 < size - margin and margin <= cx - x0 < size - margin):
+            continue                       # moved off by the source's edge
+        if acceptable(np.asarray(clipped[y0:y0 + size, x0:x0 + size]), cfg):
+            return _develop(img, clipped, y0, x0, size, rng), (cy - y0, cx - x0)
+    return None
+
+
 def load_source(path: Path, rng: np.random.Generator, size: int, cfg: "SynthConfig | None" = None) -> np.ndarray | None:
     """A random `size` crop of a linear source, mixed to grey with random weights. A
     folder is a RAW developed by `film-dust develop-source`: its `linear.npy`, with crops
@@ -192,29 +230,13 @@ def load_source(path: Path, rng: np.random.Generator, size: int, cfg: "SynthConf
         h, wd = img.shape[:2]
         if h < size or wd < size:
             raise ValueError(f"{path} is smaller than {size}")
-        centres = None
-        if cfg is not None and cfg.highlight_share and clipped is not None and rng.random() < cfg.highlight_share:
-            centres = small_highlights(path, cfg.max_clipped_cluster)
-            centres = centres if len(centres) else None
         for _ in range(20):
-            if centres is not None:
-                cy, cx = centres[int(rng.integers(len(centres)))]
-                y0 = int(np.clip(cy - rng.integers(size // 4, 3 * size // 4), 0, h - size))
-                x0 = int(np.clip(cx - rng.integers(size // 4, 3 * size // 4), 0, wd - size))
-            else:
-                y0, x0 = rng.integers(0, h - size + 1), rng.integers(0, wd - size + 1)
+            y0, x0 = rng.integers(0, h - size + 1), rng.integers(0, wd - size + 1)
             if clipped is None or acceptable(np.asarray(clipped[y0:y0 + size, x0:x0 + size]), cfg):
                 break
         else:
             return None  # no acceptable crop was found: the caller takes another source
-        rgb = np.asarray(img[y0:y0 + size, x0:x0 + size], np.float64)
-        grey = rgb @ rng.dirichlet([2.0, 2.0, 2.0])
-        med = ndimage.median_filter(grey, 3)
-        hot = grey > 4 * med + 1e-4
-        if clipped is not None:
-            hot &= ~ndimage.binary_dilation(np.asarray(clipped[y0:y0 + size, x0:x0 + size], bool))
-        grey[hot] = med[hot]
-        return np.clip(grey / max(np.percentile(grey, 99), 1e-6) * 0.8, 1e-4, None)
+        return _develop(img, clipped, y0, x0, size, rng)
     if path.suffix == ".npy":
         img = np.load(path, mmap_mode="r")
     else:
@@ -433,8 +455,22 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
     halo = context_margin(cfg)
     canvas = cfg.size + 2 * halo
     scene_rng = sample_rng(seed, index, "scene", partition)
-    scene, source = None, "procedural"
-    if sources and scene_rng.random() < 0.8:
+    scene, source, highlight = None, "procedural", None
+    # A highlight sample (`highlight_share`, drawn only when it is set, so other sets keep
+    # their streams): a developed source's crop holding a small clipped highlight inside the
+    # part the sample keeps, never a procedural scene; with share 1 none may fall short.
+    if cfg.highlight_share and scene_rng.random() < cfg.highlight_share:
+        for _ in range(60 if sources else 0):
+            src = sources[int(scene_rng.integers(len(sources)))]
+            got = load_highlight(src, scene_rng, canvas, cfg, halo)
+            if got is not None:
+                scene, (hy, hx) = got
+                highlight = [hy - halo, hx - halo]   # in the kept crop
+                source = src.name
+                break
+        if scene is None and cfg.highlight_share >= 1:
+            raise RuntimeError(f"sample {index}: no source offered a small clipped highlight")
+    if scene is None and sources and scene_rng.random() < 0.8:
         for _ in range(5):
             src = sources[int(scene_rng.integers(len(sources)))]
             scene = load_source(src, scene_rng, canvas, cfg)
@@ -491,7 +527,7 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
     inner = (slice(halo, halo + cfg.size), slice(halo, halo + cfg.size))
     clean, damaged, coverage, label = clean[inner], damaged[inner], coverage[inner], label[inner]
     meta = {
-            "context": halo,"index": index, "seed": seed, "source": source, "film": film, "grain": grain, "defects": shapes,
+            "context": halo,"index": index, "seed": seed, "source": source, "highlight": highlight, "film": film, "grain": grain, "defects": shapes,
             "defect_scale": scale, "px_per_mm": px_per_mm,
             "scan": {"blur_sigma": sigma, "noise_gain": gain, "noise_floor": floor},
             "generator_version": GENERATOR_VERSION, "grain_backend": "rawmakase", "partition": partition}
