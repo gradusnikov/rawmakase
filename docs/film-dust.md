@@ -424,3 +424,45 @@ shows).
 - Multiple training seeds, to tell a real loss of camera recall from noise.
 - The native classical baseline (the DoG baseline is Python), the Newson grain backend
   and the FILM-R external check.
+
+## Possible future improvements
+
+- **Supervised second-stage verifier (reflections, highlights, and eyes).** Zero-shot
+  vision models (Qwen2.5-VL-7B and SigLIP-2) did not separate scene reflections or eye
+  catchlights from dust (the visual-semantic prior leans toward "dust" on B&W scan crops).
+  The highest-leverage precision upgrade is a small supervised verifier trained on
+  ~600–800 explicitly labelled two-class (`dust` vs `reflection / highlight / eye / not
+  dust`) detections sampled from training rolls across both B&W and colour:
+  - include both a tight local crop and a wide context crop (~512–640 px) in RGB
+    (monochrome replicated to `[I, I, I]`) plus the candidate mask and scalar metadata
+    (area, local contrast, peak confidence);
+  - run a fast CPU linear probe on frozen multi-scale SigLIP-2 features first as a
+    signal check, then ship a compact dual-scale masked CNN as an optional second ONNX
+    stage;
+  - gate on frozen validation via training-roll LORO: ≤1.5–2 pp recall drop on both HP5
+    and `camera-bw`, ≥35% veto rate on clean held-out reflections, and eye guard strictly
+    below v1/v2 (<11/140, target ≤7).
+- **Independent multi-stock colour evaluation and low-ratio real IR training.** Round 8
+  showed that 15% real colour IR frames cut real colour FPs by ~60% (`r8-rgb`: 39.3 vs
+  95.2/MP) but diluted camera-scale recall. Next steps:
+  - scan or collect 2–3 additional colour rolls across different C-41 stocks (plus
+    camera-scanned colour negatives) to build independent colour validation and test sets;
+  - test a low real-IR share (2–5%) and/or downsampled IR crops matching camera sampling
+    (~50 px/mm) with a per-set camera recall guard to capture the real-colour FP drop
+    without losing `camera-bw` recall;
+  - explore an RGB-aware post-filter (checking chroma consistency alongside luma
+    `min_contrast`, since opaque dust attenuates R, G and B together while tinted scene
+    highlights shift chroma).
+- **Wider Stage 1 receptive field and colour synthesis realism.** Adding a dilated
+  bottleneck or multi-scale context branch to `DustUNet` could let Stage 1 reject
+  backlit foliage sky-gaps and catchlights directly. In `synth.py --color`, modelling
+  mild inter-layer dye crosstalk, chromatic aberration on scanner edges, and occasional
+  emulsion-side tinted scratches could further close the synthetic-to-real colour gap.
+- **Native contrast filter and interactive UX.** Porting `operating.py`'s local contrast
+  filter into `rawmakase-dust` (with an optional sensitivity/threshold control) brings
+  v2's offline precision directly into RAWmakase, paired with preview-and-exclude UI and
+  explicit confirmation for broad defocused blobs.
+- **Clean-room weights for public redistribution.** Before publishing weights broadly,
+  decide on FILM-AA licensing or train an alternative clean-room pack using only
+  owner-scanned IR dust libraries (expanded across multiple rolls/stocks) and procedural
+  defect shapes.
