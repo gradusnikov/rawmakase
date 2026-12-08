@@ -99,6 +99,10 @@ def data_main(argv=None):
     s.add_argument("--exemplar-share", type=float, default=0.0, help="share of defects given an exemplar shape")
     s.add_argument("--zero-defect-share", type=float, help="share of samples with no defect (1: a grain-only set)")
     s.add_argument("--soft-share", type=float, help="share of strongly out-of-focus defects")
+    s.add_argument("--clipped-highlights", choices=("avoid", "small"),
+                   help="avoid every clipped pixel in sources (default), or accept small clipped clusters")
+    s.add_argument("--highlight-share", type=float,
+                   help="share of crops centred on a small clipped highlight (with --clipped-highlights small)")
     s.add_argument("--broad-density", type=float,
                    help="broad soft defects (large, strongly defocused blobs and fibres) per mm²; "
                         "0 sets up their geometry with none, for a paired control")
@@ -236,6 +240,10 @@ def data_main(argv=None):
             cfg = replace(cfg, soft_defocus_mm=tuple(a.soft_defocus_mm))
         if a.broad_density is not None:
             cfg = replace(cfg, broad_density=a.broad_density)
+        if a.clipped_highlights:
+            cfg = replace(cfg, clipped_highlights=a.clipped_highlights)
+        if a.highlight_share is not None:
+            cfg = replace(cfg, highlight_share=a.highlight_share)
         synth.validate(cfg)
         if a.exemplars:
             cfg = replace(cfg, exemplar_library=str(a.exemplars.resolve()), exemplar_share=a.exemplar_share)

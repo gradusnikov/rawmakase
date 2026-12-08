@@ -90,3 +90,48 @@ def test_a_visible_defocused_speck_is_a_defect_not_ignored():
     damaged = (clean * (1 - coverage)).astype(np.float32)
     label = synth.labels_from(clean, damaged, coverage.astype(np.float32), c)
     assert label[64, 64] == LABEL_DEFECT
+
+
+def _source(tmp_path, clipped_blobs):
+    d = tmp_path / "shoot__frame"
+    d.mkdir()
+    rng = np.random.default_rng(0)
+    lin = (0.2 + 0.05 * rng.random((300, 300, 3))).astype(np.float32)
+    clipped = np.zeros((300, 300), bool)
+    for (y, x, r) in clipped_blobs:
+        yy, xx = np.mgrid[:300, :300]
+        disc = np.hypot(yy - y, xx - x) <= r
+        clipped |= disc
+        lin[disc] = 1.0
+    np.save(d / "linear.npy", lin)
+    np.save(d / "clipped.npy", clipped)
+    return d
+
+
+def test_small_clipped_highlights_are_accepted_and_sought_only_when_asked(tmp_path):
+    from dataclasses import replace
+    import pytest
+    src = _source(tmp_path, [(60, 60, 2), (220, 220, 40)])     # a catchlight and a big blown sky
+    base = synth.SynthConfig()
+    assert not synth.acceptable(np.load(src / "clipped.npy")[40:100, 40:100], base)
+    small = replace(base, clipped_highlights="small")
+    assert synth.acceptable(np.load(src / "clipped.npy")[40:100, 40:100], small)
+    assert not synth.acceptable(np.load(src / "clipped.npy")[180:260, 180:260], small)   # too big
+    sought = replace(small, highlight_share=1.0)
+    centres = synth.small_highlights(src, sought.max_clipped_cluster)
+    assert len(centres) == 1 and abs(centres[0][0] - 60) <= 1
+    hits = 0
+    for k in range(20):
+        crop = synth.load_source(src, np.random.default_rng(k), 64, sought)
+        hits += crop is not None and crop.max() >= 0.8 * crop.max() and (crop >= crop.max() * 0.999).sum() >= 5
+    assert hits >= 15                                           # the catchlight is in the crop, kept whole
+    with pytest.raises(SystemExit):
+        synth.validate(replace(base, highlight_share=0.5))      # needs "small"
+
+
+def test_the_default_rule_is_unchanged(tmp_path):
+    src = _source(tmp_path, [(150, 150, 3)])
+    for k in range(5):
+        a = synth.load_source(src, np.random.default_rng(k), 64)
+        b = synth.load_source(src, np.random.default_rng(k), 64, synth.SynthConfig())
+        assert (a is None and b is None) or np.array_equal(a, b)

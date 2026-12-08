@@ -83,6 +83,15 @@ class SynthConfig:
     soft_share: float | None = None
     soft_defocus_mm: tuple[float, float] | None = None
     broad_density: float | None = None   # `DefectModel.broad_density`, per mm²
+    # Clipped highlights in developed sources (catchlights, glints, lamps, sky through
+    # leaves): "avoid" takes no crop touching one (generator 3's rule); "small" accepts a
+    # crop whose clipped clusters are each at most `max_clipped_cluster` source pixels and
+    # at most `max_clipped_share` of it, and centres `highlight_share` of the crops on such a
+    # cluster, so dense small highlights are seen as clean film.
+    clipped_highlights: str = "avoid"
+    max_clipped_cluster: int = 400
+    max_clipped_share: float = 0.03
+    highlight_share: float = 0.0
     grain_points: tuple = ()
     grain_steps: tuple = (0.0, 0.0)
     extra: dict = field(default_factory=dict)
@@ -140,27 +149,70 @@ def procedural_scene(rng: np.random.Generator, size: int) -> np.ndarray:
     return scene
 
 
-def load_source(path: Path, rng: np.random.Generator, size: int) -> np.ndarray | None:
+_HIGHLIGHTS: dict = {}
+
+
+def small_highlights(path: Path, limit: int) -> np.ndarray:
+    """The centres (y, x) of a developed source's clipped clusters of at most `limit` pixels
+    (8-connected), cached per process."""
+    key = (str(path), limit)
+    if key not in _HIGHLIGHTS:
+        clipped = np.asarray(np.load(path / "clipped.npy", mmap_mode="r"), bool)
+        lab, n = ndimage.label(clipped, np.ones((3, 3), bool))
+        sizes = np.bincount(lab.ravel())[1:]
+        keep = np.nonzero(sizes <= limit)[0] + 1
+        _HIGHLIGHTS[key] = (np.array(ndimage.center_of_mass(clipped, lab, keep)).reshape(-1, 2).astype(int)
+                            if len(keep) else np.zeros((0, 2), int))
+    return _HIGHLIGHTS[key]
+
+
+def acceptable(clipped_crop: np.ndarray, cfg: "SynthConfig | None") -> bool:
+    """Whether a crop's clipping is allowed: none at all under "avoid"; under "small", each
+    clipped cluster within `max_clipped_cluster` pixels and all of them within
+    `max_clipped_share` of the crop."""
+    if not clipped_crop.any():
+        return True
+    if cfg is None or cfg.clipped_highlights == "avoid":
+        return False
+    if clipped_crop.mean() > cfg.max_clipped_share:
+        return False
+    lab, n = ndimage.label(clipped_crop, np.ones((3, 3), bool))
+    return int(np.bincount(lab.ravel())[1:].max()) <= cfg.max_clipped_cluster
+
+
+def load_source(path: Path, rng: np.random.Generator, size: int, cfg: "SynthConfig | None" = None) -> np.ndarray | None:
     """A random `size` crop of a linear source, mixed to grey with random weights. A
-    folder is a RAW developed by `film-dust develop-source`: its `linear.npy`, with
-    crops touching clipped pixels avoided and isolated hot pixels replaced by their
-    neighbourhood's median."""
+    folder is a RAW developed by `film-dust develop-source`: its `linear.npy`, with crops
+    whose clipping `cfg` doesn't allow avoided (by default any) and isolated hot pixels
+    replaced by their neighbourhood's median (never pixels of a clipped highlight: those
+    are real glints)."""
     if path.is_dir():
         img = np.load(path / "linear.npy", mmap_mode="r")
         clipped = np.load(path / "clipped.npy", mmap_mode="r") if (path / "clipped.npy").exists() else None
         h, wd = img.shape[:2]
         if h < size or wd < size:
             raise ValueError(f"{path} is smaller than {size}")
+        centres = None
+        if cfg is not None and cfg.highlight_share and clipped is not None and rng.random() < cfg.highlight_share:
+            centres = small_highlights(path, cfg.max_clipped_cluster)
+            centres = centres if len(centres) else None
         for _ in range(20):
-            y0, x0 = rng.integers(0, h - size + 1), rng.integers(0, wd - size + 1)
-            if clipped is None or not np.asarray(clipped[y0:y0 + size, x0:x0 + size]).any():
+            if centres is not None:
+                cy, cx = centres[int(rng.integers(len(centres)))]
+                y0 = int(np.clip(cy - rng.integers(size // 4, 3 * size // 4), 0, h - size))
+                x0 = int(np.clip(cx - rng.integers(size // 4, 3 * size // 4), 0, wd - size))
+            else:
+                y0, x0 = rng.integers(0, h - size + 1), rng.integers(0, wd - size + 1)
+            if clipped is None or acceptable(np.asarray(clipped[y0:y0 + size, x0:x0 + size]), cfg):
                 break
         else:
-            return None  # no crop free of clipping was found: the caller takes another source
+            return None  # no acceptable crop was found: the caller takes another source
         rgb = np.asarray(img[y0:y0 + size, x0:x0 + size], np.float64)
         grey = rgb @ rng.dirichlet([2.0, 2.0, 2.0])
         med = ndimage.median_filter(grey, 3)
         hot = grey > 4 * med + 1e-4
+        if clipped is not None:
+            hot &= ~ndimage.binary_dilation(np.asarray(clipped[y0:y0 + size, x0:x0 + size], bool))
         grey[hot] = med[hot]
         return np.clip(grey / max(np.percentile(grey, 99), 1e-6) * 0.8, 1e-4, None)
     if path.suffix == ".npy":
@@ -328,7 +380,14 @@ def validate(cfg: SynthConfig) -> None:
     """Refuses settings that would quietly make a different set from the one asked for."""
     def finite(v):
         return isinstance(v, (int, float)) and np.isfinite(v)
-    for name in ("zero_grain_share", "zero_defect_share", "exemplar_share", "soft_share"):
+    if cfg.clipped_highlights not in ("avoid", "small"):
+        raise SystemExit(f"clipped_highlights must be avoid or small, not {cfg.clipped_highlights}")
+    if cfg.clipped_highlights == "avoid" and cfg.highlight_share:
+        raise SystemExit("highlight_share needs clipped_highlights small")
+    if not (isinstance(cfg.max_clipped_cluster, int) and cfg.max_clipped_cluster > 0):
+        raise SystemExit(f"max_clipped_cluster must be a positive whole number, not {cfg.max_clipped_cluster}")
+    for name in ("zero_grain_share", "zero_defect_share", "exemplar_share", "soft_share", "max_clipped_share",
+                 "highlight_share"):
         v = getattr(cfg, name)
         if v is not None and not (finite(v) and 0 <= v <= 1):
             raise SystemExit(f"{name} must be a share between 0 and 1, not {v}")
@@ -378,7 +437,7 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
     if sources and scene_rng.random() < 0.8:
         for _ in range(5):
             src = sources[int(scene_rng.integers(len(sources)))]
-            scene = load_source(src, scene_rng, canvas)
+            scene = load_source(src, scene_rng, canvas, cfg)
             if scene is not None:
                 source = src.name
                 break
