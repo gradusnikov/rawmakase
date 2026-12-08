@@ -274,7 +274,7 @@ tensor made from other bytes silently corrupts training or evaluation:
   scanner-scale model; camera scans are now their own domain with their own grain
   calibration and smaller synthetic defects.
 
-## Lessons from rounds 4 and 5
+## Lessons from rounds 4 to 7
 
 - Real shapes matter: trained with 70% FILM-AA exemplar shapes, a model found held-out
   real dust and hair clearly better than one trained on procedural shapes only (dice
@@ -293,16 +293,95 @@ tensor made from other bytes silently corrupts training or evaluation:
 - Pixel error against a clean twin charges a faithful refill (other grain) as much as
   an unrepaired faint tail; the repair benchmark reports core and tail errors and a
   low-frequency error apart.
+- Clipped highlights were missing from the clean sources (synthesis avoided every crop
+  touching one), so catchlights and glints never appeared as clean film. Adding them
+  (`--clipped-highlights small`) barely changed firing on highlights (10–13% in every
+  arm), didn't reduce real eye repairs, and cost about 5 points of camera recall:
+  generic glints are locally indistinguishable from small dust (round 6).
+- 435 real specks measured on the Plustek colour roll with infrared (heal, then the
+  visible attenuation 1 − original / healed), calibrated by sham repairs on clean film
+  (q99 thresholds stable to ±2% leaving any frame out, about 1% held-out exceedance) and
+  each accepted by a person, became a scanner dust library (`--scanner-library`). Half
+  of eligible exemplar shapes from it didn't raise HP5 recall and again cost camera
+  recall (round 7). Both treatment arms lost camera recall where their controls didn't;
+  all runs were single-seed.
+- The validation labels miss faint specks: in a blinded spot-check, 57% of the HP5
+  detections scored false were judged real dust (0% of random clean points), 37% on
+  camera scans. Raw false detections overstate the false repairs, and a better model can
+  look worse; models are compared by a blinded review of the spots where only one fires.
+- Most whole-frame detections are grain clumps: a frame gets a few dozen real repairs
+  and a few hundred grain-sized ones. A component contrast filter is the cheapest
+  precision gain (below).
+
+## Version 1 result
+
+Model `r4-mixed` (round 4: 70% FILM-AA exemplar shapes, joint scanner and camera
+training) at a frozen operating point (`operating-point-v1.json`, `operating.py`):
+confidence 0.5, and a detection kept only when its darkest pixel lies at least 4 local
+grain deviations below its background. Chosen on the 228 annotated validation regions
+(142 HP5 on 71 frames in 2 rolls, 86 camera on 43 frames in 3 rolls; 290 annotated
+defects after water stains and an undecidable stroke were set to ignore):
+
+| | HP5 recall | HP5 false / MP | Camera recall | Camera false / MP |
+|---|---|---|---|---|
+| v1 (r4-mixed, contrast ≥ 4) | 0.672 | 9.6 | 0.782 | 22.9 |
+| r4-mixed, no filter | 0.738 | 16.2 | 0.803 | 29.5 |
+| Difference-of-Gaussians baseline | 0.885 | 889 | 0.446 | 894 |
+
+The filter removes about 40% of HP5 and 22% of camera false detections for 6.6 and 2
+points of recall, and lowers eye damage (below). Per roll, HP5 recall is 0.83 and 0.68
+(no filter); camera recall 0.72–0.94, with false detections from 11 to 56 per MP (the
+highest on a roll of backlit foliage, whose sky gaps look like dust on a negative).
+Validation counts include unannotated real specks, so true false repairs are lower: for
+r4-mixed without the filter, about 5–7 per MP on HP5 and 12–19 on camera scans.
+
+**Locked test** (scored once, after the operating point was frozen): a subset of 36
+regions declared before any model saw a test frame (9 per test roll), annotated as
+completely as possible.
+
+| | HP5 recall | HP5 false / MP | Camera recall | Camera false / MP |
+|---|---|---|---|---|
+| v1 | 2 of 3 | 9.5 | 0.704 (69/98) | 21.5 |
+| r4-mixed, no filter | 2 of 3 | 12.9 | 0.724 | 23.3 |
+| Difference-of-Gaussians baseline | 3 of 3 | 541 | 0.653 | 439 |
+
+The HP5 test rolls hold only 3 defects in their 18 regions: inconclusive. The camera
+result rests mostly on one roll (92 of 98 defects; 63 found there). On camera scans v1
+finds a little less than on validation at the same false-detection rate.
+
+**Eye guard.** On all 114 validation frames the eyes were marked (268 eyes on 80 frames)
+and their white, iris and catchlights painted (136 regions). r4-mixed's repairs touch 15
+of the 135 regions with eye pixels (1,995 px), mostly catchlights; with the v1 filter 11
+(1,707 px). Every later model touched as many or more.
+
+**Limits of version 1.**
+
+- Preview before healing, with a way to exclude repairs: catchlights and small highlights
+  are sometimes repaired, and a frame gets far more small repairs than real dust.
+- No silent automatic repair of large soft blobs without infrared; on a negative they
+  look like dense highlights (a lamp's glow). Their repair, when confirmed, must cover
+  the whole halo.
+- HP5 faint-speck recall is about 0.67 at the v1 operating point; the test can't
+  confirm it.
+- The contrast filter is in the offline tools only; the app's repair path doesn't apply
+  it yet.
+- FILM-AA's licence for training is the owner's decision; its data stays local.
+
+## Review tools
+
+`film-dust-data annotate` (validation, test and eye regions), `eyes-pick` (marking eyes
+on whole frames), `compare` (whole frames before and after a model's repair, healed on
+demand through the native path), and the blinded review pages built in the work folder
+(spot-checks and paired disagreement reviews, each bound to the generation of spots it
+shows).
+
 
 ## Not done yet
 
-- Annotation of the validation regions (in progress), and with it any model choice,
-  threshold or benchmark on real film; the test regions stay unscored until those are
-  frozen.
-- Dust masks from RGB+IR scans (heal, then the visible attenuation 1 − original /
-  healed) as a library of real dust at the scanner's optics: piloted, to be calibrated
-  (registration, sham repairs on clean film, injected known dust) before any use.
-- The native classical baseline (the DoG baseline is Python).
-- The service, saved confidence asset, Develop action and pack installation in the
-  app (plan step 6, deferred), and a clean-machine no-Python installation test.
-- The Newson grain backend and the FILM-R external check.
+- The service, saved confidence asset, Develop action, pack installation and the contrast
+  filter in the app (plan step 6, deferred), and a clean-machine no-Python test.
+- Hard negatives that teach catchlights in context (real eyes inside the training crop),
+  or more context for the model, if the eye guard must go lower.
+- Multiple training seeds, to tell a real loss of camera recall from noise.
+- The native classical baseline (the DoG baseline is Python), the Newson grain backend
+  and the FILM-R external check.

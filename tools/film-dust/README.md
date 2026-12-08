@@ -296,6 +296,48 @@ megapixel and pixel precision and recall, by stratum (random, difficult) and by
 roll, with intervals when there are three rolls or more; `--baseline WORK/canonical`
 scores a simple difference-of-Gaussians detector on the same regions.
 
+### The eye guard
+
+A repair must never touch an eye. `eyes-pick` shows each frame of a partition whole: click
+the centre of every eye (Enter saves, X marks a frame without eyes). `eyes-regions` turns
+the clicks into boxes, painted in `annotate --partition eyes-validation` with 1 (red) on
+the eye's white, iris and catchlights:
+
+```sh
+film-dust-data eyes-pick --work WORK --partition validation      # http://127.0.0.1:8767/
+film-dust-data eyes-regions --work WORK --partition validation
+film-dust-data annotate --work WORK --partition eyes-validation --reviewer NAME
+```
+
+### Choosing an operating point, and the locked test
+
+A model's operating point (`operating.py`) pins its pack by digest, with the confidence
+threshold and a component filter: a detection is kept only when its darkest pixel lies
+`min_contrast` local grain deviations below its background. Choose it on validation,
+freeze it once (`operating.freeze`), then score it:
+
+```sh
+film-dust-evaluate --regions WORK/regions/validation/regions.json \
+    --annotations WORK/regions/validation/annotations --split WORK/split.json \
+    --predictions WORK/preds/MODEL --canonical WORK/canonical \
+    --operating-point WORK/operating-point-v1.json --out report.json
+```
+
+The test is scored once, after that. Declare a subset of test regions beforehand (a
+seeded, roll-balanced choice, written as its own region set such as `regions/test-locked`),
+annotate it completely (`annotate --partition test-locked`), predict on those frames only,
+and score it with the frozen operating point.
+
+### Looking at whole frames before and after
+
+```sh
+film-dust-data compare --work WORK [--partition validation]      # http://127.0.0.1:8770/
+```
+
+Each frame is healed on demand from a model's saved confidence through the native repair
+path, kept in memory only. Hold Space for before, M outlines the repairs, the wheel zooms
+to the scan's own pixels, the number keys switch models.
+
 ## Camera-digitized negatives
 
 A negative photographed in a holder is read with `--camera`: the RAW is developed at
