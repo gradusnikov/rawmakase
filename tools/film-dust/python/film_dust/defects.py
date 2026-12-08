@@ -60,6 +60,10 @@ class DefectModel:
     long_hair_mm: tuple = (0.5, 2.5)
     # The largest exemplar's extent (its diagonal) in source pixels, for the placement reach.
     max_exemplar_px: float = 0.0
+    # A second library of measured exemplars from the scanner itself (`--scanner-library`):
+    # the share of exemplar shapes taken from it when it holds the class. Its masks are
+    # measured attenuation at SCANNER_PX_PER_MM, used as measured (opacity 1).
+    scanner_share: float = 0.0
     # Broad soft defects: a separate population of large, strongly defocused blobs and
     # fibres (what camera-digitized negatives show, cause unestablished: holder glass,
     # base-side dust...). Sizes are effective projected sizes on the film. Its own density
@@ -260,9 +264,11 @@ def procedural(rng: np.random.Generator, cls: str, px_per_mm: float, model: Defe
 
 
 def render(defects: list[dict], canvas: int, px_per_mm: float, model: DefectModel, library: dict | None,
-           shape_rng_for) -> tuple[np.ndarray, list[dict]]:
+           shape_rng_for, scanner_library: dict | None = None) -> tuple[np.ndarray, list[dict]]:
     """Attenuation on a `canvas` square from `defects` (from `layout`), each shape drawn
-    from `shape_rng_for(k)`; and what each defect became, for provenance."""
+    from `shape_rng_for(k)`; and what each defect became, for provenance. An exemplar shape
+    comes from `scanner_library` instead (measured attenuation, as measured) for
+    `model.scanner_share` of them; that draw is made only when the share is set."""
     att = np.zeros((canvas, canvas))
     record = []
     for k, d in enumerate(defects):
@@ -275,6 +281,14 @@ def render(defects: list[dict], canvas: int, px_per_mm: float, model: DefectMode
             else:
                 patch = broad_blob(rng, d["size_mm"] / 2 * px_per_mm, frac)
             shape = {"shape": "procedural"}
+        elif use_exemplar and model.scanner_share and scanner_library and scanner_library.get(d["class"]) \
+                and rng.random() < model.scanner_share:
+            pool = scanner_library[d["class"]]
+            eid, mask = pool[int(rng.integers(len(pool)))]
+            scale = px_per_mm / SCANNER_PX_PER_MM * d["scale_jitter"]
+            patch = resample(mask, scale, d["angle"], d["flip"], frac)
+            shape = {"shape": "scanner-exemplar", "exemplar": eid, "scale": scale}
+            d = {**d, "opacity": 1.0}            # measured attenuation is kept as measured
         elif use_exemplar:
             pool = library[d["class"]]
             eid, mask = pool[int(rng.integers(len(pool)))]

@@ -104,3 +104,55 @@ def test_extraction_keeps_isolated_calibrated_dust_on_flat_film(monkeypatch):
     assert len(found) == 1                              # the isolated one only
     f = found[0]
     assert f["level"] == "mid" and f["trusted_px"] > 40 and abs(f["peak"] - 0.6) < 0.15
+
+
+def _candidates(tmp_path):
+    import hashlib, json
+    d = tmp_path / "cand"
+    d.mkdir()
+    dot = np.zeros((9, 9), np.float32)
+    dot[3:6, 3:6] = 0.5
+    rod = np.zeros((5, 30), np.float32)
+    rod[2, 2:28] = 0.6
+    arrays, cands = {}, []
+    for i, (att, ans) in enumerate(((dot, "accept"), (rod, "accept"), (dot, "reject"))):
+        cid = f"Image 001#{i}"
+        k = cid.replace("#", "_")
+        arrays[k + "_att"] = att
+        arrays[k + "_trusted"] = att > 0.2
+        cands.append({"id": cid, "frame": "plustek-color/Image 001", "partition": "train", "box": [0, 0, att.shape[1], att.shape[0]],
+                      "peak": float(att.max()), "level": "mid", "att_sha256": hashlib.sha256(att.tobytes()).hexdigest()})
+    np.savez_compressed(d / "candidates.npz", **arrays)
+    (d / "manifest.json").write_text(json.dumps({"candidates": cands}))
+    return d, {c["id"]: a for c, a in zip(cands, ("accept", "accept", "reject"))}
+
+
+def test_the_library_holds_accepted_measured_dust_only(tmp_path):
+    from film_dust import exemplars
+    d, answers = _candidates(tmp_path)
+    doc = irdust.build_library(d, answers, tmp_path / "lib")
+    assert doc["review"] == {"accept": 2, "reject": 1}
+    lib = exemplars.load_library(tmp_path / "lib", "train")
+    assert len(lib["Dust"]) == 1 and len(lib["Short hair"]) == 1
+    assert abs(lib["Dust"][0][1].max() - 0.5) < 1e-6           # measured, not normalised
+    with pytest.raises(SystemExit):
+        irdust.build_library(d, answers, tmp_path / "lib")      # written once
+
+
+def test_scanner_exemplars_render_as_measured_and_only_when_asked(tmp_path):
+    from dataclasses import replace
+    from film_dust import defects, exemplars
+    d, answers = _candidates(tmp_path)
+    irdust.build_library(d, answers, tmp_path / "lib")
+    scanner = exemplars.load_library(tmp_path / "lib", "train")
+    m = defects.DefectModel(exemplar_share=1.0)
+    blob = {"family": "dust", "class": "Dust", "x": 50.0, "y": 50.0, "opacity": 0.4, "defocus_px": 0.0,
+            "soft": False, "scale_jitter": 1.0, "angle": 0.0, "flip": False}
+    film = {"Dust": [("f#1", np.ones((6, 6), np.float32))]}
+    a0, r0 = defects.render([blob], 100, defects.SCANNER_PX_PER_MM, m, film, lambda k: np.random.default_rng(k))
+    a1, r1 = defects.render([blob], 100, defects.SCANNER_PX_PER_MM, m, film, lambda k: np.random.default_rng(k), scanner)
+    assert np.array_equal(a0, a1) and r0 == r1                  # share 0: unchanged, scanner library or not
+    on = replace(m, scanner_share=1.0)
+    a2, r2 = defects.render([blob], 100, defects.SCANNER_PX_PER_MM, on, film, lambda k: np.random.default_rng(k), scanner)
+    assert r2[0]["shape"] == "scanner-exemplar" and r2[0]["opacity"] == 1.0
+    assert abs(a2.max() - 0.5) < 0.05                           # its measured attenuation, not 0.4 x a shape

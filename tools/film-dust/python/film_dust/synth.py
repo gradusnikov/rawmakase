@@ -78,6 +78,10 @@ class SynthConfig:
     # shapes and densities from, and the share of defects given an exemplar shape.
     exemplar_library: str | None = None
     exemplar_share: float = 0.0
+    # A library of measured scanner dust (`irdust` extraction, in the exemplar format) and the
+    # share of exemplar shapes drawn from it (`DefectModel.scanner_share`).
+    scanner_library: str | None = None
+    scanner_share: float = 0.0
     # The share of strongly out-of-focus defects and their defocus range in mm (dust on the
     # base side or on a holder's glass); None keeps the defect model's defaults.
     soft_share: float | None = None
@@ -399,7 +403,9 @@ def defect_model(cfg: SynthConfig) -> DefectModel:
     # priors and placement reach always come from the library actually sampled.
     manifest = Path(cfg.exemplar_library) / "manifest.json" if cfg.exemplar_library else None
     identity = hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest else None
-    key = ("model", cfg.exemplar_library, identity, cfg.exemplar_share, cfg.soft_share,
+    key = ("model", cfg.exemplar_library, identity, cfg.exemplar_share, cfg.scanner_library, cfg.scanner_share,
+           hashlib.sha256((Path(cfg.scanner_library) / "manifest.json").read_bytes()).hexdigest() if cfg.scanner_library else None,
+           cfg.soft_share,
            tuple(cfg.soft_defocus_mm) if cfg.soft_defocus_mm else None, cfg.broad_density)
     if key not in _CACHE:
         _CACHE[key] = _defect_model(cfg)
@@ -416,8 +422,10 @@ def validate(cfg: SynthConfig) -> None:
         raise SystemExit("highlight_share needs clipped_highlights small")
     if not (isinstance(cfg.max_clipped_cluster, int) and cfg.max_clipped_cluster > 0):
         raise SystemExit(f"max_clipped_cluster must be a positive whole number, not {cfg.max_clipped_cluster}")
+    if cfg.scanner_share and not cfg.scanner_library:
+        raise SystemExit("scanner_share needs scanner_library")
     for name in ("zero_grain_share", "zero_defect_share", "exemplar_share", "soft_share", "max_clipped_share",
-                 "highlight_share"):
+                 "highlight_share", "scanner_share"):
         v = getattr(cfg, name)
         if v is not None and not (finite(v) and 0 <= v <= 1):
             raise SystemExit(f"{name} must be a share between 0 and 1, not {v}")
@@ -445,8 +453,14 @@ def _defect_model(cfg: SynthConfig) -> DefectModel:
     else:
         densities = [{"dust": 0.4, "hair": 0.06}]
         weights = {"dust": {"Dust": 0.8, "Dirt": 0.2}, "hair": {"Short hair": 0.75, "Long hair": 0.25}}
+    if cfg.scanner_library:
+        # Its masks are at the scanner's sampling: their extent in FILM-AA source pixels.
+        from .defects import EXEMPLAR_PX_PER_MM
+        manifest = json.loads((Path(cfg.scanner_library) / "manifest.json").read_text())
+        max_px = max([max_px] + [float(np.hypot(e["bbox"][2] - e["bbox"][0], e["bbox"][3] - e["bbox"][1]))
+                                 * EXEMPLAR_PX_PER_MM / SCANNER_PX_PER_MM for e in manifest["exemplars"] if e.get("id")])
     validate(cfg)
-    soft = {"broad_density": cfg.broad_density}
+    soft = {"broad_density": cfg.broad_density, "scanner_share": cfg.scanner_share}
     if cfg.soft_share is not None:
         soft["soft_share"] = cfg.soft_share
     if cfg.soft_defocus_mm is not None:
@@ -506,8 +520,9 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
         for d in placed:
             d["x"] -= reach
             d["y"] -= reach
+        scanner = cached_library(cfg.scanner_library, partition) if cfg.scanner_library and cfg.scanner_share else None
         attenuation, shapes = render(placed, canvas, px_per_mm, model, exemplars,
-                                     lambda k: sample_rng(seed, index, f"shape/{k}", partition))
+                                     lambda k: sample_rng(seed, index, f"shape/{k}", partition), scanner)
         if model.broad_density is not None:
             # Broad defects from their own streams, so a set differing only in their
             # density pairs with this one in everything else.
@@ -625,6 +640,9 @@ def run(out: Path, count: int, seed: int, cfg: SynthConfig, partition: str,
     (out / "config.json").write_text(json.dumps({"config": asdict(cfg), "seed": seed, "partition": partition,
                                                  "sources_record": record_digests or None,
                                                  "exemplar_manifest": library_info, "code": code_digest(),
+                                                 "scanner_library": {"path": cfg.scanner_library,
+                                                                     "manifest_sha256": hashlib.sha256((Path(cfg.scanner_library) / "manifest.json").read_bytes()).hexdigest()}
+                                                 if cfg.scanner_library else None,
                                                  # The resolved defect model: every range the
                                                  # defects were drawn from, source defaults included.
                                                  "defect_model": asdict(defect_model(cfg)),

@@ -106,6 +106,9 @@ def data_main(argv=None):
     s.add_argument("--exemplar-share", type=float, default=0.0, help="share of defects given an exemplar shape")
     s.add_argument("--zero-defect-share", type=float, help="share of samples with no defect (1: a grain-only set)")
     s.add_argument("--soft-share", type=float, help="share of strongly out-of-focus defects")
+    s.add_argument("--scanner-library", type=Path,
+                   help="a library of measured scanner dust (accepted `irdust` candidates, exemplar format)")
+    s.add_argument("--scanner-share", type=float, help="share of exemplar shapes drawn from --scanner-library")
     s.add_argument("--clipped-highlights", choices=("avoid", "small"),
                    help="avoid every clipped pixel in sources (default), or accept small clipped clusters")
     s.add_argument("--highlight-share", type=float,
@@ -254,6 +257,10 @@ def data_main(argv=None):
             cfg = replace(cfg, soft_defocus_mm=tuple(a.soft_defocus_mm))
         if a.broad_density is not None:
             cfg = replace(cfg, broad_density=a.broad_density)
+        if a.scanner_library:
+            cfg = replace(cfg, scanner_library=str(a.scanner_library.resolve()), scanner_share=a.scanner_share or 0.0)
+        elif a.scanner_share:
+            raise SystemExit("--scanner-share needs --scanner-library")
         if a.clipped_highlights:
             cfg = replace(cfg, clipped_highlights=a.clipped_highlights)
         if a.highlight_share is not None:

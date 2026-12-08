@@ -19,12 +19,15 @@ error reads as attenuation, which is why the null distribution sets the threshol
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 from pathlib import Path
 
 import numpy as np
 from scipy import ndimage
+
+from .defects import SCANNER_PX_PER_MM
 
 ESTIMATOR_VERSION = 1
 CROP = 512
@@ -274,6 +277,54 @@ def extract_crop(crop: np.ndarray, request: np.ndarray, thresholds: dict, isolat
                     "trusted_px": int(trusted.sum()), "unit_px": int(unit.sum()),
                     "healed": healed[y0:y1, x0:x1].astype(np.float32)})
     return out, outcome
+
+
+def build_library(candidates: Path, answers: dict, out: Path) -> dict:
+    """A scanner-dust library in the exemplar format (`exemplars.load_library`) from the
+    candidates a person accepted: each mask the measured attenuation (soft, as measured), its
+    class from its shape (elongated: "Short hair", else "Dust"), all in the training partition.
+    Rejected and unsure candidates are left out and counted. Written once."""
+    from .exemplars import mask_digest
+    if out.exists():
+        raise SystemExit(f"{out} exists: libraries are written once")
+    manifest = json.loads((candidates / "manifest.json").read_text())
+    arrays = np.load(candidates / "candidates.npz")
+    out.mkdir(parents=True)
+    by_scan: dict[str, dict] = {}
+    entries, scans = [], {}
+    for c in manifest["candidates"]:
+        if answers.get(c["id"]) != "accept":
+            continue
+        if c["partition"] != "train":
+            raise SystemExit(f"{c['id']} is not a training frame's")
+        key = c["id"].replace("#", "_")
+        att = arrays[key + "_att"].astype(np.float32)
+        if hashlib.sha256(att.tobytes()).hexdigest() != c["att_sha256"]:
+            raise SystemExit(f"{c['id']}'s attenuation doesn't match its manifest")
+        support = arrays[key + "_trusted"]
+        ys, xs = np.nonzero(support)
+        cov = np.cov(np.c_[ys, xs].T) if len(ys) > 2 else np.eye(2)
+        ev = np.sort(np.linalg.eigvalsh(cov))
+        elongation = float(np.sqrt(ev[1] / max(ev[0], 1e-6)))
+        length = float(max(ys.ptp(), xs.ptp()) + 1) if len(ys) else 0.0
+        cls = "Short hair" if elongation > 3.5 and length >= 20 else "Dust"
+        scan = c["frame"].split("/")[-1]
+        by_scan.setdefault(scan, {})[key] = att
+        scans[scan] = {"partition": "train", "frame": c["frame"], "px_per_mm": SCANNER_PX_PER_MM, "density": False}
+        x0, y0, x1, y1 = c["box"]
+        entries.append({"id": c["id"], "scan": scan, "class": cls, "partition": "train", "bbox": [x0, y0, x1, y1],
+                        "mask_sha256": mask_digest(att), "measured": True, "peak": c["peak"], "level": c["level"],
+                        "elongation": round(elongation, 2), "review": "accept"})
+    for scan, masks in by_scan.items():
+        np.savez_compressed(out / f"{scan}.npz", **masks)
+    from collections import Counter
+    doc = {"source": "accepted irdust candidates", "candidates_manifest_sha256":
+           hashlib.sha256((candidates / "manifest.json").read_bytes()).hexdigest(),
+           "review": dict(Counter(answers.get(c["id"], "unanswered") for c in manifest["candidates"])),
+           "scans": scans, "exemplars": entries,
+           "note": "measured attenuation at the scanner's sampling; training partition only; density not representative"}
+    write(out / "manifest.json", doc)
+    return doc
 
 
 def write(path: Path, doc: dict) -> None:
