@@ -92,8 +92,8 @@ impl DustModel {
         self.provider
     }
 
-    /// Runs the network on one `[1, 1, height, width]` tensor and returns its
-    /// `[1, 1, height, width]` answer, for parity checks on tensors of any size.
+    /// Runs the network on one `[1, C, height, width]` planar tensor (`C` from the
+    /// pack's contract, 1 or 3) and returns its `[1, 1, height, width]` answer.
     pub fn run_tensor(
         &mut self,
         input: &[f32],
@@ -102,9 +102,10 @@ impl DustModel {
         cancel: Cancel<'_>,
     ) -> Result<Vec<f32>, InferenceError> {
         runtime::cancelled(cancel)?;
-        if input.len() != width * height {
+        let channels = self.pack.contract.input.channels;
+        if input.len() != channels * width * height {
             return Err(InferenceError::Failed(format!(
-                "a tensor of {} values is not {width} × {height}",
+                "a tensor of {} values is not {channels} × {width} × {height}",
                 input.len()
             )));
         }
@@ -114,7 +115,7 @@ impl DustModel {
         );
         let session = &mut self.session;
         runtime::guarded(cancel, |options| {
-            let tensor = TensorRef::from_array_view(([1usize, 1, height, width], input))
+            let tensor = TensorRef::from_array_view(([1usize, channels, height, width], input))
                 .map_err(runtime::failed)?;
             let outputs = session
                 .run_with_options(ort::inputs![input_name.as_str() => tensor], options)

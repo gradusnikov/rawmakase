@@ -47,6 +47,7 @@ def data_main(argv=None):
     s.add_argument("--work", type=Path, required=True)
     s.add_argument("--strict", type=float, default=0.6)
     s.add_argument("--candidate", type=float, default=0.85)
+    s.add_argument("--visible", action="store_true", help="also save visible.npy (16-bit H×W×C) for RGB training")
     s.add_argument("--only", nargs="*", help="frame ids")
     s = sub.add_parser("split", help="group-level train/validation/test split, made once")
     s.add_argument("--inventory", type=Path, required=True)
@@ -99,11 +100,12 @@ def data_main(argv=None):
     s.add_argument("--threshold", type=float, default=0.5)
     s.add_argument("--dilation", type=int, default=2)
     s.add_argument("--out", type=Path, required=True)
-    s = sub.add_parser("synthesize", help="synthetic monochrome pairs")
+    s = sub.add_parser("synthesize", help="synthetic monochrome or colour pairs")
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--partition", choices=("train", "validation", "test"), required=True)
     s.add_argument("--count", type=int, required=True)
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--color", action="store_true", help="synthesize 3-channel colour negative pairs")
     s.add_argument("--sources", type=Path, help="folder of linear developed RAW crops (.tif/.npy)")
     s.add_argument("--exemplars", type=Path, help="FILM-AA exemplar library (exemplars.build); its training scans also "
                    "give the defect densities")
@@ -173,6 +175,8 @@ def data_main(argv=None):
             camera = bool(frame.get("native", {}).get("camera"))
             wanted = {"digest": frame.get("digest"), "camera": camera,
                       "ir": [a.strict, a.candidate] if frame.get("usable_infrared") else None}
+            if a.visible:
+                wanted["visible"] = True
             stamp = can / "prepared.json"
             if complete(stamp) == wanted:
                 continue  # prepared from this file, in this mode, at these thresholds
@@ -182,7 +186,7 @@ def data_main(argv=None):
             # is never mistaken for older outputs to adopt.
             stamp.parent.mkdir(parents=True, exist_ok=True)
             stamp.write_text(json.dumps({"state": "refreshing"}) + "\n")
-            native.canonical(Path(frame["path"]), can, camera=camera)
+            native.canonical(Path(frame["path"]), can, visible=a.visible, camera=camera)
             if frame.get("usable_infrared"):
                 native.ir_analysis(Path(frame["path"]), ir, a.strict, a.candidate)
                 rep = registration.check(can, ir, reg)
@@ -250,7 +254,7 @@ def data_main(argv=None):
     elif a.command == "synthesize":
         from . import synth
         sources = sorted(a.sources.iterdir()) if a.sources else []
-        cfg = synth.SynthConfig(size=a.size)
+        cfg = synth.SynthConfig(size=a.size, color=a.color)
         if a.grain_calibration:
             cfg = cfg.calibrated(a.grain_calibration)
         from dataclasses import replace

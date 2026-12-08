@@ -22,10 +22,13 @@ from . import native, tiling
 
 OPSET = 17
 INPUT = "intensity"
+INPUT_RGB = "rgb"
 OUTPUT = "confidence"
 FORMAT = "rawmakase-film-dust-pack"
 PREPROCESSING = "scanner-intensity-transmission"
 PREPROCESSING_VERSION = 1
+PREPROCESSING_RGB = "scanner-rgb-transmission"
+PREPROCESSING_RGB_VERSION = 1
 # Standard operators the exported graph may use.
 ALLOWED_OPS = {
     "Conv", "Relu", "MaxPool", "Resize", "Concat", "Log", "Sigmoid", "Clip", "Max", "Mul",
@@ -72,10 +75,12 @@ def load_model(checkpoint: Path | None, config: dict, seed: int):
 def export_onnx(model, path: Path, tile: int) -> None:
     import torch
 
-    example = torch.rand(1, 1, tile, tile)
+    channels = int(getattr(model, "in_channels", 1))
+    input_name = INPUT_RGB if channels == 3 else INPUT
+    example = torch.rand(1, channels, tile, tile)
     kwargs = dict(
-        input_names=[INPUT], output_names=[OUTPUT], opset_version=OPSET,
-        dynamic_axes={INPUT: {0: "n", 2: "h", 3: "w"}, OUTPUT: {0: "n", 2: "h", 3: "w"}},
+        input_names=[input_name], output_names=[OUTPUT], opset_version=OPSET,
+        dynamic_axes={input_name: {0: "n", 2: "h", 3: "w"}, OUTPUT: {0: "n", 2: "h", 3: "w"}},
         do_constant_folding=True,
     )
     try:
@@ -98,15 +103,16 @@ def torch_tile(model):
     import torch
 
     def run(tile: np.ndarray) -> np.ndarray:
+        x = tile[None, None] if tile.ndim == 2 else np.transpose(tile, (2, 0, 1))[None]
         with torch.no_grad():
-            return model(torch.from_numpy(tile[None, None].astype(np.float32))).numpy()[0, 0]
+            return model(torch.from_numpy(x.astype(np.float32))).numpy()[0, 0]
     return run
 
 
-def fixtures(rng: np.random.Generator, tile: int, real: np.ndarray | None) -> dict[str, np.ndarray]:
+def fixtures(rng: np.random.Generator, tile: int, real: np.ndarray | None, channels: int = 1) -> dict[str, np.ndarray]:
     """Canonical tensors in the contract's range: film-like transmission with grain and
     dark specks, and, when given, a crop of a real canonical scan."""
-    def film(h, w):
+    def film_mono(h, w):
         base = 0.05 + 0.6 * rng.random() * np.ones((h, w), np.float32)
         yy, xx = np.mgrid[0:h, 0:w]
         base += 0.2 * np.sin(xx / 37.0) * np.cos(yy / 23.0)
@@ -115,12 +121,39 @@ def fixtures(rng: np.random.Generator, tile: int, real: np.ndarray | None) -> di
             cy, cx, r = rng.integers(0, h), rng.integers(0, w), rng.integers(1, 6)
             base[(yy - cy) ** 2 + (xx - cx) ** 2 <= r * r] *= 0.2
         return np.clip(base, 0, 1).astype(np.float32)
+
+    def film_rgb(h, w):
+        # Simulated orange-masked colour negative transmission with achromatic specks.
+        yy, xx = np.mgrid[0:h, 0:w]
+        mask = np.array([0.82, 0.48, 0.26], np.float32)
+        out = np.empty((h, w, 3), np.float32)
+        for c in range(3):
+            plane = (0.08 + 0.55 * rng.random()) * mask[c] * np.ones((h, w), np.float32)
+            plane += 0.15 * mask[c] * np.sin(xx / (31.0 + 7 * c)) * np.cos(yy / (19.0 + 5 * c))
+            plane += rng.normal(0, 0.008 * mask[c], (h, w))
+            out[..., c] = plane
+        for _ in range(max(1, h * w // 20000)):
+            cy, cx, r = rng.integers(0, h), rng.integers(0, w), rng.integers(1, 6)
+            out[(yy - cy) ** 2 + (xx - cx) ** 2 <= r * r] *= 0.2
+        return np.clip(out, 0, 1).astype(np.float32)
+
+    film = film_rgb if channels == 3 else film_mono
     out = {"tile": film(tile, tile), "odd_frame": film(533, 777), "small_frame": film(37, 100)}
+    if channels == 3:
+        mono = film_mono(100, 137)
+        out["mono_frame"] = np.repeat(mono[..., None], 3, axis=-1)
     if real is not None:
-        h, w = real.shape
+        arr = real.astype(np.float32) / 65535.0 if real.dtype == np.uint16 else real.astype(np.float32)
+        if channels == 3 and arr.ndim == 2:
+            arr = np.repeat(arr[..., None], 3, axis=-1)
+        elif channels == 3 and arr.ndim == 3 and arr.shape[2] == 1:
+            arr = np.repeat(arr, 3, axis=-1)
+        elif channels == 1 and arr.ndim == 3:
+            arr = arr.mean(axis=-1)
+        h, w = arr.shape[:2]
         ch, cw = min(h, 901), min(w, 1203)
         y0, x0 = (h - ch) // 2, (w - cw) // 2
-        out["real_crop"] = np.ascontiguousarray(real[y0:y0 + ch, x0:x0 + cw], dtype=np.float32)
+        out["real_crop"] = np.ascontiguousarray(arr[y0:y0 + ch, x0:x0 + cw], dtype=np.float32)
     return out
 
 
@@ -152,15 +185,19 @@ def export(checkpoint: Path | None, out: Path, config: dict, *, tile: int, overl
     out.mkdir(parents=True)
     onnx_path = out / "model.onnx"
     export_onnx(model, onnx_path, tile)
+    channels = int(model_config.get("in_channels", 1))
+    input_name = INPUT_RGB if channels == 3 else INPUT
+    prep_name = PREPROCESSING_RGB if channels == 3 else PREPROCESSING
+    prep_ver = PREPROCESSING_RGB_VERSION if channels == 3 else PREPROCESSING_VERSION
     manifest = {
         "format": FORMAT,
         "format_version": 1,
         "id": model_id,
         "version": version,
         "model": {"file": onnx_path.name, "size_bytes": onnx_path.stat().st_size, "sha256": sha256(onnx_path)},
-        "input": {"name": INPUT, "channels": 1},
+        "input": {"name": input_name, "channels": channels},
         "output": {"name": OUTPUT, "channels": 1},
-        "preprocessing": {"name": PREPROCESSING, "version": PREPROCESSING_VERSION},
+        "preprocessing": {"name": prep_name, "version": prep_ver},
         "tiling": {"tile": tile, "overlap": overlap},
         "opset": OPSET,
         "training": {**training, "model_config": model_config},
@@ -169,7 +206,7 @@ def export(checkpoint: Path | None, out: Path, config: dict, *, tile: int, overl
 
     rng = np.random.default_rng(seed)
     real_tensor = np.load(real) if real is not None else None
-    tensors = fixtures(rng, tile, real_tensor)
+    tensors = fixtures(rng, tile, real_tensor, channels=channels)
     run = torch_tile(model)
     parity_dir = out / "parity"
     parity_dir.mkdir()
@@ -202,15 +239,17 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--overlap", type=int, default=64)
     p.add_argument("--base", type=int, default=16)
     p.add_argument("--depth", type=int, default=4)
+    p.add_argument("--channels", type=int, choices=(1, 3), default=1, help="input channels (1 intensity, 3 RGB)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--id", default="film-dust-unet")
     p.add_argument("--version", default="0.0.0")
     p.add_argument("--runtime", type=Path, help="ONNX Runtime library for the native parity run")
-    p.add_argument("--real", type=Path, help="a canonical intensity.npy to take a parity crop from")
+    p.add_argument("--real", type=Path, help="a canonical intensity.npy or visible.npy to take a parity crop from")
     p.add_argument("--force", action="store_true")
     a = p.parse_args(argv)
     if (a.checkpoint is None) != a.untrained:
         p.error("give a checkpoint or --untrained, not both")
-    report = export(a.checkpoint, a.out, {"base": a.base, "depth": a.depth}, tile=a.tile, overlap=a.overlap,
-                    seed=a.seed, model_id=a.id, version=a.version, runtime=a.runtime, real=a.real, force=a.force)
+    report = export(a.checkpoint, a.out, {"base": a.base, "depth": a.depth, "in_channels": a.channels},
+                    tile=a.tile, overlap=a.overlap, seed=a.seed, model_id=a.id, version=a.version,
+                    runtime=a.runtime, real=a.real, force=a.force)
     print(json.dumps(report, indent=2))

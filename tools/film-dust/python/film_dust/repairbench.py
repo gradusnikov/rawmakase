@@ -45,7 +45,10 @@ IGNORE_LEVEL = 0.02
 
 
 def residual(x: np.ndarray) -> np.ndarray:
-    lg = np.log(np.clip(x.astype(np.float64), 1e-4, None))
+    arr = x.astype(np.float64)
+    if arr.ndim == 3:
+        arr = arr.mean(axis=-1)
+    lg = np.log(np.clip(arr, 1e-4, None))
     return lg - ndimage.gaussian_filter(lg, 4)
 
 
@@ -74,22 +77,29 @@ LOWFREQ_SIGMA = 3.0
 
 
 def measure(clean, damaged, healed, support, requested, refused: bool = False, coverage=None) -> dict:
-    err = np.abs(healed.astype(np.float64) - clean)
+    diff = healed.astype(np.float64) - clean
+    err = np.abs(diff).mean(axis=-1) if diff.ndim == 3 else np.abs(diff)
     # Pixel error against the clean twin's own grain charges a faithful refill (different
     # grain) as much as an unrepaired faint tail, which favours masks that leave tails alone.
     # So the error is also given split into core and tail, and low-pass filtered.
-    lowfreq = np.abs(ndimage.gaussian_filter(healed.astype(np.float64) - clean, LOWFREQ_SIGMA))
+    if diff.ndim == 3:
+        lowfreq = np.abs(ndimage.gaussian_filter(diff, (LOWFREQ_SIGMA, LOWFREQ_SIGMA, 0.0))).mean(axis=-1)
+    else:
+        lowfreq = np.abs(ndimage.gaussian_filter(diff, LOWFREQ_SIGMA))
     band = requested & ~support
     # Visible damage: where the twins differ by more than EXTENT_RELATIVE of the clean
     # value (they share their noise, so the difference is the damage alone). A repair
     # there is not a false repair, however far it lies from the support.
-    extent = np.abs(damaged.astype(np.float64) - clean) > EXTENT_RELATIVE * np.abs(clean)
+    ext = np.abs(damaged.astype(np.float64) - clean) > EXTENT_RELATIVE * np.abs(clean)
+    extent = ext.any(axis=-1) if ext.ndim == 3 else ext
+    changed = np.abs(healed - damaged) > 1e-7
+    changed_2d = changed.any(axis=-1) if changed.ndim == 3 else changed
     near = ndimage.binary_dilation(support, iterations=3) | extent
     false = requested & ~near
     out = {
         "support_px": int(support.sum()), "support_abs_error": float(err[support].sum()),
         "band_px": int(band.sum()), "band_abs_error": float(err[band].sum()),
-        "outside_changed_px": int((np.abs(healed - damaged) > 1e-7)[~requested].sum()),
+        "outside_changed_px": int(changed_2d[~requested].sum()),
         "requested_px": int(requested.sum()), "false_px": int(false.sum()),
         "false_components": int(ndimage.label(false)[1]),
         "support_lowfreq_abs_error": float(lowfreq[support].sum()),
@@ -109,7 +119,7 @@ def measure(clean, damaged, healed, support, requested, refused: bool = False, c
     # included), against the clean twin's detrended texture there; a refused request
     # repaired nothing and takes no part. False repairs on clean film are reported apart.
     if not refused:
-        repaired = requested & (np.abs(healed - damaged) > 1e-7)
+        repaired = requested & changed_2d
         rc, rh = residual(clean), residual(healed)
         for name, where in (("grain_ratio", repaired), ("false_grain_ratio", repaired & ~near)):
             if where.sum() > 20:
@@ -133,13 +143,21 @@ def bench(samples: list[Path], pack: Path | None, runtime: Path | None, threshol
                                         max_coverage=max_coverage)
             row["oracle"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False), coverage=coverage),
                              "outcome": outcome}
-            extent = np.abs(damaged.astype(np.float64) - clean) > EXTENT_RELATIVE * np.abs(clean)
+            ext = np.abs(damaged.astype(np.float64) - clean) > EXTENT_RELATIVE * np.abs(clean)
+            extent = ext.any(axis=-1) if ext.ndim == 3 else ext
             healed, req, outcome = heal(damaged, extent.astype(np.float32), tmp, threshold=0.5, dilation=dilation,
                                         max_coverage=max_coverage)
             row["extent"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False), coverage=coverage),
                              "outcome": outcome}
             if pack:
-                conf = native.run_tensor(pack, damaged, tiled=True, runtime=runtime)
+                pack_channels = int(json.loads((pack / "dust-model.json").read_text())["input"]["channels"])
+                if pack_channels == 3 and damaged.ndim == 2:
+                    model_in = np.repeat(damaged[..., None], 3, axis=-1)
+                elif pack_channels == 1 and damaged.ndim == 3:
+                    model_in = damaged.mean(axis=-1)
+                else:
+                    model_in = damaged
+                conf = native.run_tensor(pack, model_in, tiled=True, runtime=runtime)
                 healed, req, outcome = heal(damaged, conf, tmp, threshold=threshold, dilation=dilation,
                                             max_coverage=max_coverage)
                 row["predicted"] = {**measure(clean, damaged, healed, support, req, outcome.get("refused", False), coverage=coverage),

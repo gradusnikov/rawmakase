@@ -70,7 +70,7 @@ def ir_analysis(scan: Path, out: Path, strict: float, candidate: float, repair: 
 
 def grain(encoded: np.ndarray, amount: float, size: float, roughness: float, seed: int,
           edge: float | None = None) -> np.ndarray:
-    """The renderer's grain added to `encoded` (float32 H×W in the sRGB-curve encoding)."""
+    """The renderer's grain added to `encoded` (float32 H×W or H×W×3 in the sRGB-curve encoding)."""
     with tempfile.TemporaryDirectory() as tmp:
         src, dst = Path(tmp) / "in.npy", Path(tmp) / "out.npy"
         np.save(src, np.ascontiguousarray(encoded, dtype=np.float32))
@@ -83,7 +83,7 @@ def grain(encoded: np.ndarray, amount: float, size: float, roughness: float, see
 
 
 def run_tensor(pack: Path, tensor: np.ndarray, tiled: bool = False, runtime: Path | None = None) -> np.ndarray:
-    """The pack's network run natively on `tensor` (float32 H×W), as one tensor or
+    """The pack's network run natively on `tensor` (float32 H×W or H×W×3), as one tensor or
     through the deployed tiler."""
     with tempfile.TemporaryDirectory() as tmp:
         src, dst = Path(tmp) / "in.npy", Path(tmp) / "out.npy"

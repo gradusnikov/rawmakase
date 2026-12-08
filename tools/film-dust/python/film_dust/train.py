@@ -44,6 +44,36 @@ def file_sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def to_channels(x: np.ndarray, in_channels: int) -> np.ndarray:
+    """Normalizes a crop to `in_channels` (1 -> H×W, 3 -> H×W×3); monochrome crops
+    are replicated to `[I, I, I]` for 3-channel models."""
+    x = np.asarray(x, np.float32)
+    if in_channels == 1:
+        return x.mean(axis=-1) if x.ndim == 3 else x
+    if x.ndim == 2:
+        return np.repeat(x[..., None], 3, axis=-1)
+    if x.ndim == 3 and x.shape[2] == 1:
+        return np.repeat(x, 3, axis=-1)
+    return x
+
+
+def adapt_init_state_dict(state_dict: dict, model) -> tuple[dict, int | None]:
+    """Adapts a 1-channel checkpoint to warm-start a 3-channel model when `down.0.conv.0.weight`
+    has 1 input channel: copies channel 0 (log-luma) and zeros chroma channels 1..2 so step 0
+    matches the 1-channel model on monochrome inputs."""
+    key = "down.0.conv.0.weight"
+    if getattr(model, "in_channels", 1) == 3 and key in state_dict and state_dict[key].shape[1] == 1:
+        import torch
+
+        adapted = dict(state_dict)
+        w1 = state_dict[key]
+        w3 = torch.zeros((w1.shape[0], 3, w1.shape[2], w1.shape[3]), dtype=w1.dtype, device=w1.device)
+        w3[:, 0:1] = w1
+        adapted[key] = w3
+        return adapted, 1
+    return state_dict, None
+
+
 class Synthetic:
     def __init__(self, dirs: list[Path]):
         self.files = sorted(f for d in dirs for f in Path(d).glob("*.npz"))
@@ -53,18 +83,21 @@ class Synthetic:
     def sample(self, rng: np.random.Generator, crop: int):
         d = np.load(self.files[int(rng.integers(len(self.files)))])
         x, y = d["damaged"], d["label"]
-        h, w = x.shape
+        h, w = x.shape[:2]
         y0, x0 = rng.integers(0, h - crop + 1), rng.integers(0, w - crop + 1)
         return x[y0:y0 + crop, x0:x0 + crop], y[y0:y0 + crop, x0:x0 + crop]
 
 
 class IrCrops:
     """Crops of training frames' IR labels: around positives, from trusted clean film,
-    and hard negatives (strong visible detail with no defect)."""
+    and hard negatives (strong visible detail with no defect). When `in_channels == 3`,
+    reads `visible.npy` (16-bit H×W×C linear scanner samples) whenever present, falling
+    back to `intensity.npy`."""
 
-    def __init__(self, cfg: dict, base: Path):
+    def __init__(self, cfg: dict, base: Path, in_channels: int = 1):
         split = json.loads((base / cfg["split"]).read_text())
         self.frames = []
+        self.in_channels = in_channels
         excluded = set(cfg.get("exclude", []))
         for fid in excluded:
             if split["frames"].get(fid) != "train":
@@ -76,16 +109,23 @@ class IrCrops:
             meta = json.loads((lab / "meta.json").read_text()) if (lab / "meta.json").exists() else {}
             if not meta.get("usable"):
                 continue
-            self.frames.append((fid, base / cfg["canonical"] / fid / "intensity.npy", lab / "labels.npy"))
+            can = base / cfg["canonical"] / fid
+            vis = can / "visible.npy"
+            use_vis = in_channels == 3 and vis.exists()
+            self.frames.append((fid, vis if use_vis else can / "intensity.npy", lab / "labels.npy", use_vis))
         if not self.frames:
             raise SystemExit("no usable IR-labelled training frames")
         self.mix = cfg.get("crops") or {"positive": 0.5, "clean": 0.25, "hard": 0.25}
         self.cache = {}
 
+    @property
+    def rgb_frame_count(self) -> int:
+        return sum(1 for *_, use_vis in self.frames if use_vis)
+
     def load(self, i):
         if i not in self.cache:
-            fid, xi, yi = self.frames[i]
-            self.cache[i] = (np.load(xi, mmap_mode="r"), np.load(yi, mmap_mode="r"))
+            fid, xi, yi, use_vis = self.frames[i]
+            self.cache[i] = (np.load(xi, mmap_mode="r"), np.load(yi, mmap_mode="r"), use_vis)
         return self.cache[i]
 
     def sample(self, rng: np.random.Generator, crop: int):
@@ -99,11 +139,11 @@ class IrCrops:
         raise SystemExit(f"no {crop}-pixel crop with enough labelled pixels in any IR training frame")
 
     def sample_frame(self, index: int, rng: np.random.Generator, crop: int):
-        x, y = self.load(index)
-        if min(x.shape) < crop:
+        x, y, use_vis = self.load(index)
+        h, w = x.shape[:2]
+        if min(h, w) < crop:
             return None
         fallback = None
-        h, w = x.shape
         kind = rng.choice(list(self.mix), p=np.array(list(self.mix.values())) / sum(self.mix.values()))
         for _ in range(50):
             if kind == "positive":
@@ -120,8 +160,12 @@ class IrCrops:
             if (yc != LABEL_IGNORE).mean() < 0.5:
                 continue
             xc = np.asarray(x[y0:y0 + crop, x0:x0 + crop], np.float32)
+            if use_vis:
+                xc = xc / np.float32(65535.0)
+            xc = to_channels(xc, self.in_channels)
             if kind == "hard":
-                g = np.abs(np.diff(xc, axis=0)).mean() + np.abs(np.diff(xc, axis=1)).mean()
+                grey = xc.mean(axis=-1) if xc.ndim == 3 else xc
+                g = np.abs(np.diff(grey, axis=0)).mean() + np.abs(np.diff(grey, axis=1)).mean()
                 if g < np.float32(0.01) and rng.random() < 0.8:
                     fallback = (xc, yc)  # a valid pair, just not hard: kept together
                     continue
@@ -129,13 +173,24 @@ class IrCrops:
         return fallback
 
 
-def augment(x, y, rng, exposure):
+def augment(x, y, rng, exposure, *, in_channels: int = 1, channel_exposure=None,
+            chroma_dropout: float = 0.0, channel_permute: bool = False):
+    x = to_channels(x, in_channels)
     k = int(rng.integers(4))
     x, y = np.rot90(x, k), np.rot90(y, k)
     if rng.random() < 0.5:
         x, y = x[:, ::-1], y[:, ::-1]
     if exposure:
         x = np.clip(x * rng.uniform(*exposure), 0, 1)
+    if in_channels == 3:
+        if channel_permute and rng.random() < 0.5:
+            x = x[..., rng.permutation(3)]
+        if channel_exposure:
+            gains = rng.uniform(channel_exposure[0], channel_exposure[1], size=(1, 1, 3)).astype(np.float32)
+            x = np.clip(x * gains, 0, 1)
+        if chroma_dropout and rng.random() < chroma_dropout:
+            grey = x.mean(axis=-1, keepdims=True)
+            x = np.repeat(grey, 3, axis=-1)
     return np.ascontiguousarray(x, np.float32), np.ascontiguousarray(y)
 
 
@@ -151,9 +206,15 @@ class Samples(_Stream):
     seeded by the run's seed and its index, so a run is reproducible for a given number
     of workers."""
 
-    def __init__(self, sources, names, weights, seed, crop, exposure):
+    def __init__(self, sources, names, weights, seed, crop, exposure, *,
+                 in_channels: int = 1, channel_exposure=None, chroma_dropout: float = 0.0,
+                 channel_permute: bool = False):
         self.sources, self.names, self.weights = sources, names, weights
         self.seed, self.crop, self.exposure = seed, crop, exposure
+        self.in_channels = in_channels
+        self.channel_exposure = channel_exposure
+        self.chroma_dropout = chroma_dropout
+        self.channel_permute = channel_permute
 
     def __iter__(self):
         import torch
@@ -162,7 +223,15 @@ class Samples(_Stream):
         rng = np.random.default_rng([self.seed, info.id if info else 0])
         while True:
             src = self.sources[self.names[int(rng.choice(len(self.names), p=self.weights))]]
-            x, y = augment(*src.sample(rng, self.crop), rng, self.exposure)
+            x, y = augment(
+                *src.sample(rng, self.crop), rng, self.exposure,
+                in_channels=self.in_channels,
+                channel_exposure=self.channel_exposure,
+                chroma_dropout=self.chroma_dropout,
+                channel_permute=self.channel_permute,
+            )
+            if self.in_channels == 3:
+                x = np.ascontiguousarray(np.transpose(x, (2, 0, 1)))
             yield torch.from_numpy(x), torch.from_numpy(y)
 
 
@@ -238,11 +307,14 @@ def evaluate_synthetic(model, dirs: list[Path], device, threshold: float = 0.5) 
 
     tp = fp = fn = 0
     fp_clean = clean_px = 0
+    in_channels = int(getattr(model, "in_channels", 1))
     model.eval()
     with torch.no_grad():
         for f in sorted(fl for d in dirs for fl in Path(d).glob("*.npz")):
             d = np.load(f)
-            x = torch.from_numpy(d["damaged"][None, None]).to(device)
+            img = to_channels(d["damaged"], in_channels)
+            x_np = img[None, None] if in_channels == 1 else np.ascontiguousarray(np.transpose(img, (2, 0, 1)))[None]
+            x = torch.from_numpy(x_np).to(device)
             p = model(x)[0, 0].cpu().numpy() >= threshold
             y = d["label"]
             valid = y != LABEL_IGNORE
@@ -329,11 +401,15 @@ def train(config_path: Path) -> dict:
     rng = np.random.default_rng(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build(cfg.get("model", {})).to(device)
+    in_channels = model.in_channels
     init_meta = None
     if cfg.get("init"):
         state = torch.load(base / cfg["init"], map_location=device, weights_only=False)
-        model.load_state_dict(state["model"])
+        sd, adapted_from = adapt_init_state_dict(state["model"], model)
+        model.load_state_dict(sd)
         init_meta = {"checkpoint": cfg["init"], "sha256": file_sha(base / cfg["init"]), "metrics": state["meta"].get("best")}
+        if adapted_from is not None:
+            init_meta["adapted_from_channels"] = adapted_from
     data = cfg["data"]
     mix = data.get("mix", {"synthetic": 1, "ir": 0})
     sources = {}
@@ -343,7 +419,7 @@ def train(config_path: Path) -> dict:
         ir_cfg = dict(data["ir"])
         if data.get("ir_crops"):
             ir_cfg["crops"] = data["ir_crops"]
-        sources["ir"] = IrCrops(ir_cfg, base)
+        sources["ir"] = IrCrops(ir_cfg, base, in_channels=in_channels)
     names = list(sources)
     weights = np.array([mix[n] for n in names], float)
     weights /= weights.sum()
@@ -367,7 +443,9 @@ def train(config_path: Path) -> dict:
         "schedule": cfg.get("schedule", "cosine"),
         "config": cfg, "config_sha256": file_sha(config_path), "seed": seed, "device": str(device),
         "replay": dict(zip(names, weights.tolist())),
+        "in_channels": in_channels,
         "ir_frames": [f[0] for f in sources["ir"].frames] if "ir" in sources else [],
+        "ir_rgb_frames": sources["ir"].rgb_frame_count if "ir" in sources else 0,
         "split_sha256": file_sha(base / data["ir"]["split"]) if data.get("ir", {}).get("split") and (base / data["ir"]["split"]).exists() else None,
         "init": init_meta, "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "selection": val.get("select", "dice"), "patience": val.get("patience", 6),
@@ -383,17 +461,29 @@ def train(config_path: Path) -> dict:
         if schedule == "cosine" else None)
     crop, batch = int(cfg.get("crop", 256)), int(cfg.get("batch", 16))
     steps, every = int(cfg.get("steps", 4000)), int(val.get("every", 250))
-    exposure = cfg.get("augment", {}).get("exposure")
+    aug = cfg.get("augment", {})
+    exposure = aug.get("exposure")
+    channel_exposure = aug.get("channel_exposure")
+    chroma_dropout = float(aug.get("chroma_dropout", 0.0))
+    channel_permute = bool(aug.get("channel_permute", False))
     best, best_score, bad, history = None, -np.inf, 0, []
     workers = int(cfg.get("workers", 8))
     meta["workers"] = workers
     stream = torch.utils.data.DataLoader(
-        Samples(sources, names, weights, seed, crop, exposure), batch_size=batch, num_workers=workers,
-        persistent_workers=workers > 0, prefetch_factor=4 if workers else None)
+        Samples(
+            sources, names, weights, seed, crop, exposure,
+            in_channels=in_channels,
+            channel_exposure=channel_exposure,
+            chroma_dropout=chroma_dropout,
+            channel_permute=channel_permute,
+        ),
+        batch_size=batch, num_workers=workers,
+        persistent_workers=workers > 0, prefetch_factor=4 if workers else None,
+    )
     batches = iter(stream)
     for step in range(1, steps + 1):
         xb, yb = next(batches)
-        x = xb[:, None].to(device)
+        x = (xb[:, None] if xb.ndim == 3 else xb).to(device)
         y = yb[:, None].to(device)
         loss = masked_loss(model.logits(x), y)
         opt.zero_grad()

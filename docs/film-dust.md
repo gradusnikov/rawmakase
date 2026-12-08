@@ -71,12 +71,18 @@ Frozen from the Plustek OpticFilm 8300i / SilverFast 9.2.9 HDRi scans
 - **Samples.** The scanner's linear code values, turned upright by the file's
   orientation, full resolution, before any crop, lens correction, inversion or edit.
   Polarity is the negative's transmission as scanned (dust is darker).
-- **Model input.** Scanner intensity: `(r + g + b) / (3 × 65535)` for RGB, `v / 65535`
-  for grayscale, in `f32`. A scanner measure, not a calibrated luminance. No per-tile
-  or per-frame levels. The infrared plane is never an input.
-- **Network.** `[N, 1, H, W]` float in, `[N, 1, H, W]` confidence (sigmoid) out, named in
-  the pack's `dust-model.json`. The network's own first step is a fixed log of the
-  transmission, inside the ONNX graph.
+- **Model input.** Two contracts are supported:
+  - `scanner-intensity-transmission` version 1 (1-channel `[N, 1, H, W]`): scanner
+    intensity `(r + g + b) / (3 × 65535)` for RGB, `v / 65535` for grayscale, in `f32`.
+  - `scanner-rgb-transmission` version 1 (3-channel `[N, 3, H, W]`): planar linear RGB
+    normalized by `65535` in `f32`; grayscale scans are replicated to `[I, I, I]`.
+  Neither applies per-tile or per-frame levels, and the infrared plane is never an input.
+- **Network.** `[N, 1, H, W]` or `[N, 3, H, W]` float in, `[N, 1, H, W]` confidence
+  (sigmoid) out, named in the pack's `dust-model.json`. The network's own first step is
+  inside the ONNX graph: a fixed log of transmission for 1-channel models, and log-luma
+  plus log-chroma `[L, log R − log G, log B − log G]` for 3-channel models (so
+  monochrome `[I, I, I]` maps to `[L, 0, 0]`, opaque dust shifts `L` while leaving local
+  chroma flat, and an orange mask becomes a constant chroma offset).
 - **Tiling.** Square tiles (512 by default) every `tile − overlap` pixels, a last
   tile ending on the edge, mirrored past the frame's edge pixels, blended by ramps
   over the shared overlap (64 by default). No resizing. Frames smaller than a tile and
@@ -368,6 +374,37 @@ of the 135 regions with eye pixels (1,995 px), mostly catchlights; with the v1 f
 - The contrast filter is in the offline tools only; the app's repair path doesn't apply
   it yet.
 - FILM-AA's licence for training is the owner's decision; its data stays local.
+
+## Round 8: unified 3-channel RGB + monochrome (`v2`, `r8-rgb-syn`)
+
+Extending the contract and U-Net to 3-channel linear RGB (`scanner-rgb-transmission` v1,
+in-graph `[L, log R − log G, log B − log G]` transform) enables visible-light dust
+detection on both monochrome and colour negatives without infrared:
+
+- **Synthesis (`synthesize --color`):** developed Canon RAWs and procedural scenes retain
+  RGB, pass through randomized per-channel characteristic curves and C-41 orange masks,
+  receive independent per-channel native grain, and share achromatic dust attenuation.
+- **Training (`in_channels: 3`):** warm-starting from 1-channel `r4-mixed` copies channel
+  0 (log-luma) and zeros chroma channels 1–2 for exact step-0 equivalence on monochrome,
+  with `channel_exposure`, `chroma_dropout` and `channel_permute` augmentations.
+- **Two arms (4000 steps, cosine `lr 5e-4`, 50/50 scanner/camera mono + colour synthetic):**
+  - `r8-rgb` mixed 15% real `plustek-color` IR frames (`visible.npy`): cut same-roll real
+    colour false detections by ~60% (95.2 → 39.3 false/MP at 46/48 recall) and lowered
+    the eye guard to 9/140, but the scanner-only IR share diluted camera-scale training
+    and dropped `camera-bw` recall (0.782 → 0.560).
+  - `r8-rgb-syn` (`mix.ir = 0`, purely synthetic mono + colour) passed every per-set
+    guard (`best.pt` at step 3500; ONNX parity `max_abs = 2.97 × 10⁻⁵`, 0 flips across
+    all 5 fixtures including a 901 × 1203 real Kodak Gold crop) and strictly dominated v1
+    at the same operating point (`operating-point-v2.json`, threshold 0.5, contrast ≥ 4):
+
+| Model (contrast ≥ 4) | HP5 recall | HP5 false / MP | Camera recall | Camera false / MP | Eyes (/140) | Real colour* (recall / false per MP) |
+|---|---|---|---|---|---|---|
+| v1 (`r4-mixed`, 1-ch) | 0.672 | 9.6 | 0.782 | 22.9 | 11 (904 px) | 0.958 (46/48) / 95.2 |
+| `r8-rgb` (3-ch + 15% IR) | 0.639 | 5.2 | 0.560 | 11.1 | 9 (955 px) | 0.958 (46/48) / 39.3 *(same roll)* |
+| **v2 (`r8-rgb-syn`, 3-ch)** | **0.672** | **7.2** | **0.782** | **20.7** | **11 (873 px)** | **0.958 (46/48) / 84.6** *(zero-shot)* |
+
+*\*Exploratory check on 11 held-out `plustek-color` IR frames (178.15 MP, 48 defects);
+independent multi-stock colour rolls remain needed for a colour generalization claim.*
 
 ## Review tools
 

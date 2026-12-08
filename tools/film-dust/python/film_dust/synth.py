@@ -98,6 +98,7 @@ class SynthConfig:
     highlight_share: float = 0.0
     grain_points: tuple = ()
     grain_steps: tuple = (0.0, 0.0)
+    color: bool = False
     extra: dict = field(default_factory=dict)
 
     def calibrated(self, path: Path) -> "SynthConfig":
@@ -153,6 +154,34 @@ def procedural_scene(rng: np.random.Generator, size: int) -> np.ndarray:
     return scene
 
 
+def procedural_scene_rgb(rng: np.random.Generator, size: int) -> np.ndarray:
+    """A 3-channel linear colour scene built in log exposure: shared luminance structure
+    plus independent chromatic gradients, patches, strokes and tinted/neutral highlights."""
+    base = procedural_scene(rng, size)
+    yy, xx = np.mgrid[0:size, 0:size].astype(np.float64) / size
+    chroma = np.zeros((size, size, 3), np.float64)
+    for c in range(3):
+        chroma[..., c] += rng.uniform(-0.8, 0.8) * (xx - 0.5) + rng.uniform(-0.8, 0.8) * (yy - 0.5)
+        for scale in (4, 16):
+            noise = ndimage.gaussian_filter(rng.normal(size=(size, size)), size / scale)
+            chroma[..., c] += rng.uniform(0, 0.6) * noise / (noise.std() + 1e-9)
+    # Coloured blocks / strokes (real chromatic edges that are not neutral dust).
+    for _ in range(rng.integers(0, 6)):
+        x0, y0 = rng.integers(0, size - 20, 2)
+        w, h = rng.integers(3, 18), rng.integers(3, 18)
+        chroma[y0:y0 + h, x0:x0 + w] += rng.uniform(-1.0, 1.0, 3)
+    chroma -= chroma.mean(axis=-1, keepdims=True)
+    scene = base[..., None] * np.exp2(chroma)
+    # Tinted specular highlights in addition to the neutral ones in `base`.
+    for _ in range(rng.integers(0, 4)):
+        cy, cx = rng.integers(0, size, 2)
+        r = rng.uniform(1, 5)
+        tint = rng.uniform(0.3, 1.5, 3)
+        bump = np.exp(-(((yy * size - cy) ** 2 + (xx * size - cx) ** 2) / (2 * r * r)))
+        scene += 3.0 * bump[..., None] * tint[None, None, :]
+    return np.clip(scene, 1e-4, None)
+
+
 _HIGHLIGHTS: dict = {}
 
 
@@ -192,18 +221,32 @@ def acceptable(clipped_crop: np.ndarray, cfg: "SynthConfig | None") -> bool:
     return int(np.bincount(lab.ravel())[1:].max()) <= cfg.max_clipped_cluster
 
 
-def _develop(img, clipped, y0: int, x0: int, size: int, rng: np.random.Generator) -> np.ndarray:
-    """A developed source's crop mixed to grey with random weights, isolated hot pixels
-    replaced by their neighbourhood's median (never pixels of a clipped highlight: those are
-    real glints), scaled so its 99th percentile is 0.8."""
-    rgb = np.asarray(img[y0:y0 + size, x0:x0 + size], np.float64)
-    grey = rgb @ rng.dirichlet([2.0, 2.0, 2.0])
-    med = ndimage.median_filter(grey, 3)
-    hot = grey > 4 * med + 1e-4
-    if clipped is not None:
-        hot &= ~ndimage.binary_dilation(np.asarray(clipped[y0:y0 + size, x0:x0 + size], bool))
-    grey[hot] = med[hot]
-    return np.clip(grey / max(np.percentile(grey, 99), 1e-6) * 0.8, 1e-4, None)
+def _develop(img, clipped, y0: int, x0: int, size: int, rng: np.random.Generator, color: bool = False) -> np.ndarray:
+    """A developed source's crop (mixed to grey when `color` is False, kept as 3-channel
+    RGB when `color` is True), isolated hot pixels replaced by their neighbourhood's
+    median (never pixels of a clipped highlight: those are real glints), scaled so its
+    99th percentile is 0.8."""
+    rgb = np.asarray(img[y0:y0 + size, x0:x0 + size], np.float64)[..., :3]
+    clip_mask = ndimage.binary_dilation(np.asarray(clipped[y0:y0 + size, x0:x0 + size], bool)) if clipped is not None else None
+    if not color:
+        grey = rgb @ rng.dirichlet([2.0, 2.0, 2.0])
+        med = ndimage.median_filter(grey, 3)
+        hot = grey > 4 * med + 1e-4
+        if clip_mask is not None:
+            hot &= ~clip_mask
+        grey[hot] = med[hot]
+        return np.clip(grey / max(np.percentile(grey, 99), 1e-6) * 0.8, 1e-4, None)
+    out = rgb.copy()
+    for c in range(3):
+        ch = out[..., c]
+        med = ndimage.median_filter(ch, 3)
+        hot = ch > 4 * med + 1e-4
+        if clip_mask is not None:
+            hot &= ~clip_mask
+        ch[hot] = med[hot]
+    out *= np.exp(rng.uniform(-0.25, 0.25, 3))[None, None, :]
+    luma = out.mean(axis=-1)
+    return np.clip(out / max(np.percentile(luma, 99), 1e-6) * 0.8, 1e-4, None)
 
 
 def load_highlight(path: Path, rng: np.random.Generator, size: int, cfg: "SynthConfig", margin: int):
@@ -226,16 +269,17 @@ def load_highlight(path: Path, rng: np.random.Generator, size: int, cfg: "SynthC
         if not (margin <= cy - y0 < size - margin and margin <= cx - x0 < size - margin):
             continue                       # moved off by the source's edge
         if acceptable(np.asarray(clipped[y0:y0 + size, x0:x0 + size]), cfg):
-            return _develop(img, clipped, y0, x0, size, rng), (cy - y0, cx - x0)
+            return _develop(img, clipped, y0, x0, size, rng, color=cfg.color), (cy - y0, cx - x0)
     return None
 
 
 def load_source(path: Path, rng: np.random.Generator, size: int, cfg: "SynthConfig | None" = None) -> np.ndarray | None:
-    """A random `size` crop of a linear source, mixed to grey with random weights. A
-    folder is a RAW developed by `film-dust develop-source`: its `linear.npy`, with crops
+    """A random `size` crop of a linear source (grey by default, or RGB when `cfg.color`).
+    A folder is a RAW developed by `film-dust develop-source`: its `linear.npy`, with crops
     whose clipping `cfg` doesn't allow avoided (by default any) and isolated hot pixels
     replaced by their neighbourhood's median (never pixels of a clipped highlight: those
     are real glints)."""
+    color = bool(cfg.color) if cfg is not None else False
     if path.is_dir():
         img = np.load(path / "linear.npy", mmap_mode="r")
         clipped = np.load(path / "clipped.npy", mmap_mode="r") if (path / "clipped.npy").exists() else None
@@ -248,30 +292,37 @@ def load_source(path: Path, rng: np.random.Generator, size: int, cfg: "SynthConf
                 break
         else:
             return None  # no acceptable crop was found: the caller takes another source
-        return _develop(img, clipped, y0, x0, size, rng)
+        return _develop(img, clipped, y0, x0, size, rng, color=color)
     if path.suffix == ".npy":
         img = np.load(path, mmap_mode="r")
     else:
         import tifffile
         img = tifffile.imread(path)
     img = np.asarray(img, np.float64)
-    if img.ndim == 3:
+    if not color and img.ndim == 3:
         w = rng.dirichlet([2.0, 2.0, 2.0])
         img = img[..., :3] @ w
+    elif color and img.ndim == 2:
+        img = np.repeat(img[..., None], 3, axis=-1)
+    elif color and img.ndim == 3:
+        img = img[..., :3]
     if img.max() > 1.5:
         img = img / 65535.0
-    h, wd = img.shape
+    h, wd = img.shape[:2]
     if h < size or wd < size:
         raise ValueError(f"{path} is smaller than {size}")
     y0, x0 = rng.integers(0, h - size + 1), rng.integers(0, wd - size + 1)
     crop = img[y0:y0 + size, x0:x0 + size]
-    return np.clip(crop / max(np.percentile(crop, 99), 1e-6) * 0.8, 1e-4, None)
+    scale = max(np.percentile(crop.mean(axis=-1) if crop.ndim == 3 else crop, 99), 1e-6)
+    return np.clip(crop / scale * 0.8, 1e-4, None)
 
 
 # --- 2. film appearance -----------------------------------------------------------
 
 def negative(scene: np.ndarray, rng: np.random.Generator, cfg: SynthConfig) -> tuple[np.ndarray, dict]:
     """Transmission of a negative exposed to `scene`, as the scanner's linear samples."""
+    if scene.ndim == 3:
+        return negative_rgb(scene, rng, cfg)
     dmin = uniform(rng, cfg.base_density)
     drange = uniform(rng, cfg.density_range)
     mid = np.log10(np.median(scene)) + rng.uniform(-0.5, 0.5)
@@ -281,6 +332,35 @@ def negative(scene: np.ndarray, rng: np.random.Generator, cfg: SynthConfig) -> t
     density = dmin + drange / (1 + np.exp(-(4 * slope / drange) * (logE - mid)))
     transmission = 10 ** (-(density - dmin)) * 0.9  # the clear base reads near 0.9
     return transmission, {"dmin": dmin, "drange": drange, "mid_log_exposure": float(mid), "slope": slope}
+
+
+def negative_rgb(scene: np.ndarray, rng: np.random.Generator, cfg: SynthConfig) -> tuple[np.ndarray, dict]:
+    """Transmission of a 3-channel colour negative exposed to `scene`: per-channel
+    characteristic curves plus a randomized C-41 orange mask (or near-neutral base)."""
+    dmin = uniform(rng, cfg.base_density)
+    drange0 = uniform(rng, cfg.density_range)
+    mid0 = np.log10(np.median(scene.mean(axis=-1))) + rng.uniform(-0.5, 0.5)
+    slope0 = rng.uniform(0.55, 0.8)
+    drange = np.clip(drange0 + rng.uniform(-0.2, 0.2, 3), 0.6, None)
+    mid = mid0 + rng.uniform(-0.18, 0.18, 3)
+    slope = np.clip(slope0 + rng.uniform(-0.1, 0.1, 3), 0.35, 1.2)
+    if rng.random() < 0.85:
+        # C-41 orange mask: red transmits most, green mid, blue least.
+        br = float(rng.uniform(0.65, 0.95))
+        bg = br * float(rng.uniform(0.30, 0.72))
+        bb = bg * float(rng.uniform(0.25, 0.72))
+        base = np.array([br, bg, bb], np.float64)
+    else:
+        # Near-neutral base (e.g. camera backlight balanced or low-mask film).
+        br = float(rng.uniform(0.75, 0.95))
+        base = br * np.array([1.0, float(rng.uniform(0.85, 1.0)), float(rng.uniform(0.80, 1.0))], np.float64)
+    logE = np.log10(np.clip(scene, 1e-6, None))
+    density = dmin + drange[None, None, :] / (1 + np.exp(-(4 * slope / drange)[None, None, :] * (logE - mid[None, None, :])))
+    transmission = 10 ** (-(density - dmin)) * base[None, None, :]
+    return transmission, {
+        "dmin": dmin, "drange": drange.tolist(), "mid_log_exposure": mid.tolist(),
+        "slope": slope.tolist(), "base_transmission": base.tolist(),
+    }
 
 
 # --- 3. grain ---------------------------------------------------------------------
@@ -346,7 +426,8 @@ def hair_shape(rng, size, width, length) -> np.ndarray:
 # --- 5. scan and 6. labels --------------------------------------------------------
 
 def scan(transmission: np.ndarray, sigma: float, z: np.ndarray, gain: float, floor: float) -> np.ndarray:
-    blurred = ndimage.gaussian_filter(transmission, sigma, mode="reflect")
+    s = (sigma, sigma, 0.0) if transmission.ndim == 3 else sigma
+    blurred = ndimage.gaussian_filter(transmission, s, mode="reflect")
     noisy = blurred + np.sqrt(gain * np.clip(blurred, 0, None) + floor) * z
     return (np.round(np.clip(noisy, 0, 1) * 65535) / 65535).astype(np.float32)
 
@@ -357,16 +438,28 @@ PEAK_WINDOW = 21
 LABEL_REACH = max(9 // 2 + 15 // 2, PEAK_WINDOW // 2) + 1
 
 
-def labels_from(clean: np.ndarray, damaged: np.ndarray, coverage: np.ndarray, cfg: SynthConfig) -> np.ndarray:
-    change = clean.astype(np.float64) - damaged
-    hp = clean - ndimage.uniform_filter(clean.astype(np.float64), 9)
+def _visibility_snr(clean: np.ndarray, damaged: np.ndarray) -> np.ndarray:
+    change = clean - damaged
+    hp = clean - ndimage.uniform_filter(clean, 9)
     local = np.sqrt(ndimage.uniform_filter(hp ** 2, 15)) + 1e-6
-    visible = change > cfg.visibility * local
+    return change / local
+
+
+def labels_from(clean: np.ndarray, damaged: np.ndarray, coverage: np.ndarray, cfg: SynthConfig) -> np.ndarray:
+    c64 = clean.astype(np.float64)
+    d64 = damaged.astype(np.float64)
+    if c64.ndim == 3:
+        snr = _visibility_snr(c64.mean(axis=-1), d64.mean(axis=-1))
+        for ch in range(c64.shape[2]):
+            snr = np.maximum(snr, _visibility_snr(c64[..., ch], d64[..., ch]))
+        visible = snr > cfg.visibility
+    else:
+        visible = _visibility_snr(c64, d64) > cfg.visibility
     # A pixel is a defect where its change stands out and its coverage is a substantial
     # share of the defect's own peak: relative, so a strongly defocused speck, whose
     # coverage is spread thin but which is plainly visible, is a defect, not ignored.
     peak = ndimage.maximum_filter(coverage, PEAK_WINDOW, mode="nearest")
-    label = np.full(clean.shape, LABEL_CLEAN, np.uint8)
+    label = np.full(clean.shape[:2], LABEL_CLEAN, np.uint8)
     label[coverage > cfg.coverage_ignore] = LABEL_IGNORE
     label[(coverage >= np.maximum(cfg.coverage_ignore, cfg.coverage_positive * peak)) & visible] = LABEL_DEFECT
     return label
@@ -500,7 +593,8 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
                 source = src.name
                 break
     if scene is None:
-        scene, source = procedural_scene(scene_rng, canvas), "procedural"
+        scene = procedural_scene_rgb(scene_rng, canvas) if cfg.color else procedural_scene(scene_rng, canvas)
+        source = "procedural"
     film_rng = sample_rng(seed, index, "film", partition)
     transmission, film = negative(scene, film_rng, cfg)
     grain_rng = sample_rng(seed, index, "grain", partition)
@@ -537,7 +631,7 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
     else:
         attenuation = np.zeros((canvas, canvas))
     clean_t = grained
-    damaged_t = grained * (1 - attenuation)
+    damaged_t = grained * (1 - attenuation[..., None]) if grained.ndim == 3 else grained * (1 - attenuation)
     scan_rng = sample_rng(seed, index, "scan", partition)
     sigma = uniform(scan_rng, cfg.blur_sigma)
     gain = float(np.exp(scan_rng.uniform(*np.log(cfg.noise_gain))))
@@ -550,7 +644,8 @@ def generate(index: int, seed: int, cfg: SynthConfig, sources: list[Path], exemp
     inner = (slice(halo, halo + cfg.size), slice(halo, halo + cfg.size))
     clean, damaged, coverage, label = clean[inner], damaged[inner], coverage[inner], label[inner]
     meta = {
-            "context": halo,"index": index, "seed": seed, "source": source, "highlight": highlight, "film": film, "grain": grain, "defects": shapes,
+            "context": halo, "index": index, "seed": seed, "source": source, "color": cfg.color,
+            "highlight": highlight, "film": film, "grain": grain, "defects": shapes,
             "defect_scale": scale, "px_per_mm": px_per_mm,
             "scan": {"blur_sigma": sigma, "noise_gain": gain, "noise_floor": floor},
             "generator_version": GENERATOR_VERSION, "grain_backend": "rawmakase", "partition": partition}

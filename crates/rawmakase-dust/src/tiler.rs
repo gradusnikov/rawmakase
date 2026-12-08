@@ -81,11 +81,29 @@ pub fn tile_input(
     y0: usize,
     tile: usize,
 ) -> Vec<f32> {
+    tile_input_channels(image, 1, width, height, x0, y0, tile)
+}
+
+/// The tile at `x0`, `y0` of side `tile` from planar `image` (`channels` × `height` × `width`),
+/// returned planar (`channels` × `tile` × `tile`), mirrored past its edges.
+pub fn tile_input_channels(
+    image: &[f32],
+    channels: usize,
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    tile: usize,
+) -> Vec<f32> {
     let columns: Vec<usize> = (0..tile).map(|t| mirror(x0 + t, width)).collect();
-    let mut out = Vec::with_capacity(tile * tile);
-    for ty in 0..tile {
-        let row = mirror(y0 + ty, height) * width;
-        out.extend(columns.iter().map(|x| image[row + x]));
+    let plane = width * height;
+    let mut out = Vec::with_capacity(channels * tile * tile);
+    for c in 0..channels {
+        let base = c * plane;
+        for ty in 0..tile {
+            let row = base + mirror(y0 + ty, height) * width;
+            out.extend(columns.iter().map(|x| image[row + x]));
+        }
     }
     out
 }
@@ -93,12 +111,13 @@ pub fn tile_input(
 /// Progress through a frame: tiles answered and the tiles there are.
 pub type Progress<'a> = &'a mut dyn FnMut(usize, usize);
 
-/// A frame of scanner intensity, `width` × `height` values row by row.
+/// A planar frame (`channels` × `height` × `width` values, each plane row by row).
 #[derive(Clone, Copy)]
 pub struct Frame<'a> {
     pub values: &'a [f32],
     pub width: usize,
     pub height: usize,
+    pub channels: usize,
 }
 
 /// Runs `model` over `frame` in the tiles
@@ -125,10 +144,11 @@ pub fn run(
         values: image,
         width,
         height,
+        channels,
     } = frame;
-    if width == 0 || height == 0 || image.len() != width * height {
+    if channels == 0 || width == 0 || height == 0 || image.len() != channels * width * height {
         return Err(InferenceError::Failed(format!(
-            "an image of {} values is not {width} × {height}",
+            "an image of {} values is not {channels} × {width} × {height}",
             image.len()
         )));
     }
@@ -178,7 +198,7 @@ pub fn run(
             .collect();
         for (xi, x0) in xs.iter().copied().enumerate() {
             rawmakase_inference::runtime::cancelled(cancel)?;
-            let input = tile_input(image, width, height, x0, y0, tile);
+            let input = tile_input_channels(image, channels, width, height, x0, y0, tile);
             let output = model.run(&input, tile, cancel)?;
             if output.len() != tile * tile {
                 return Err(InferenceError::OutputInvalid(format!(
@@ -211,10 +231,26 @@ pub fn run(
     Ok(())
 }
 
-/// [`run`] into a full-frame map of `width` × `height` values.
+/// [`run`] into a full-frame map of `width` × `height` values for a 1-channel frame.
 pub fn run_frame(
     model: &mut dyn TileModel,
     image: &[f32],
+    width: usize,
+    height: usize,
+    tiling: Tiling,
+    cancel: Cancel<'_>,
+    progress: Progress<'_>,
+) -> Result<Vec<f32>, InferenceError> {
+    run_frame_channels(model, image, 1, width, height, tiling, cancel, progress)
+}
+
+/// [`run`] into a full-frame map of `width` × `height` values for a planar
+/// `channels` × `height` × `width` frame.
+#[allow(clippy::too_many_arguments)]
+pub fn run_frame_channels(
+    model: &mut dyn TileModel,
+    image: &[f32],
+    channels: usize,
     width: usize,
     height: usize,
     tiling: Tiling,
@@ -226,6 +262,7 @@ pub fn run_frame(
         values: image,
         width,
         height,
+        channels,
     };
     run(model, frame, tiling, cancel, progress, |y, values| {
         out[y * width..(y + 1) * width].copy_from_slice(values)
@@ -306,6 +343,7 @@ mod tests {
                     values: &img,
                     width: 40,
                     height: 40,
+                    channels: 1,
                 },
                 Tiling { tile, overlap },
                 Cancel::NEVER,
@@ -361,6 +399,7 @@ mod tests {
                 values: &image(w, h),
                 width: w,
                 height: h,
+                channels: 1,
             },
             TILING,
             Cancel::NEVER,
@@ -429,6 +468,49 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, InferenceError::OutputInvalid(_)), "{err:?}");
+    }
+
+    #[test]
+    fn multichannel_tiling_matches_each_plane() {
+        struct ChannelMean;
+        impl TileModel for ChannelMean {
+            fn run(
+                &mut self,
+                input: &[f32],
+                side: usize,
+                _cancel: Cancel<'_>,
+            ) -> Result<Vec<f32>, InferenceError> {
+                let plane = side * side;
+                assert_eq!(input.len(), 3 * plane);
+                Ok((0..plane)
+                    .map(|i| (input[i] + input[plane + i] + input[2 * plane + i]) / 3.)
+                    .collect())
+            }
+        }
+        let (w, h) = (97, 73);
+        let plane = w * h;
+        let r: Vec<f32> = (0..plane).map(|i| (i % 97) as f32 / 97.).collect();
+        let g: Vec<f32> = (0..plane).map(|i| (i / 97) as f32 / 73.).collect();
+        let b: Vec<f32> = vec![0.25; plane];
+        let mut rgb = Vec::with_capacity(3 * plane);
+        rgb.extend_from_slice(&r);
+        rgb.extend_from_slice(&g);
+        rgb.extend_from_slice(&b);
+        let out = run_frame_channels(
+            &mut ChannelMean,
+            &rgb,
+            3,
+            w,
+            h,
+            TILING,
+            Cancel::NEVER,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        for i in 0..plane {
+            let expected = (r[i] + g[i] + b[i]) / 3.;
+            assert!((out[i] - expected).abs() < 1e-6);
+        }
     }
 
     #[test]

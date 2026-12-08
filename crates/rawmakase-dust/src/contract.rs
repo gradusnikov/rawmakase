@@ -3,12 +3,18 @@
 //! the network takes and answers, so a pack trained on another contract is refused
 //! rather than run on inputs it never saw.
 //!
-//! The contract this crate implements is [`PREPROCESSING`] version 1: scanner
-//! intensity ([`crate::intensity`]) of a negative's linear transmission, upright,
-//! full resolution, before any crop, inversion or edit; one channel, `[N, 1, H, W]`
-//! float tensors; the network ends in a sigmoid, so its output is a confidence in
-//! 0 to 1 per pixel. Tiles are [`Tiling::tile`] square, mirrored past the image's
-//! edges, overlapping by [`Tiling::overlap`].
+//! The contracts this crate implements:
+//!
+//! - [`PREPROCESSING`] version 1 (`scanner-intensity-transmission`): one-channel
+//!   scanner intensity ([`crate::intensity::from_samples`]), `[N, 1, H, W]`.
+//! - [`PREPROCESSING_RGB`] version 1 (`scanner-rgb-transmission`): three-channel
+//!   linear RGB transmission ([`crate::intensity::rgb_from_samples`]), `[N, 3, H, W]`
+//!   (monochrome scans replicated to `[I, I, I]`).
+//!
+//! Both take a negative's linear transmission, upright, full resolution, before
+//! any crop, inversion or edit; the network ends in a sigmoid, so its output is
+//! `[N, 1, H, W]` confidence in 0 to 1 per pixel. Tiles are [`Tiling::tile`]
+//! square, mirrored past the image's edges, overlapping by [`Tiling::overlap`].
 use crate::InferenceError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,9 +25,12 @@ pub const MANIFEST: &str = "dust-model.json";
 /// The manifest format this crate reads.
 pub const FORMAT: &str = "rawmakase-film-dust-pack";
 pub const FORMAT_VERSION: u32 = 1;
-/// The preprocessing this crate implements; a pack naming another is refused.
+/// The 1-channel preprocessing contract.
 pub const PREPROCESSING: &str = "scanner-intensity-transmission";
 pub const PREPROCESSING_VERSION: u32 = 1;
+/// The 3-channel RGB preprocessing contract (monochrome scans replicated to `[I, I, I]`).
+pub const PREPROCESSING_RGB: &str = "scanner-rgb-transmission";
+pub const PREPROCESSING_RGB_VERSION: u32 = 1;
 /// The largest tile side accepted from a manifest, and the smallest.
 const MAX_TILE: usize = 2048;
 const MIN_TILE: usize = 32;
@@ -104,16 +113,23 @@ impl Contract {
                 self.format, self.format_version
             ));
         }
-        if self.preprocessing.name != PREPROCESSING
-            || self.preprocessing.version != PREPROCESSING_VERSION
-        {
+        let expected_input_channels = match (
+            self.preprocessing.name.as_str(),
+            self.preprocessing.version,
+        ) {
+            (PREPROCESSING, PREPROCESSING_VERSION) => 1,
+            (PREPROCESSING_RGB, PREPROCESSING_RGB_VERSION) => 3,
+            _ => {
+                return invalid(format!(
+                    "the model takes {} version {}, not {PREPROCESSING} version {PREPROCESSING_VERSION} or {PREPROCESSING_RGB} version {PREPROCESSING_RGB_VERSION}",
+                    self.preprocessing.name, self.preprocessing.version
+                ));
+            }
+        };
+        if self.input.channels != expected_input_channels || self.output.channels != 1 {
             return invalid(format!(
-                "the model takes {} version {}, not {PREPROCESSING} version {PREPROCESSING_VERSION}",
-                self.preprocessing.name, self.preprocessing.version
+                "the model must take {expected_input_channels} channel(s) and answer one channel"
             ));
-        }
-        if self.input.channels != 1 || self.output.channels != 1 {
-            return invalid("the model must take and answer one channel".into());
         }
         let Tiling { tile, overlap } = self.tiling;
         if !(MIN_TILE..=MAX_TILE).contains(&tile) || tile % 16 != 0 {
@@ -285,6 +301,25 @@ mod tests {
         let text = serde_json::to_string(&manifest(b"w")).unwrap();
         let unknown = text.replacen('{', r#"{"surprise": 1,"#, 1);
         assert!(Contract::parse(&unknown).is_err());
+    }
+
+    #[test]
+    fn rgb_contract_is_accepted_with_three_input_channels_only() {
+        let mut rgb = manifest(b"weights");
+        rgb.preprocessing = Preprocessing {
+            name: PREPROCESSING_RGB.into(),
+            version: PREPROCESSING_RGB_VERSION,
+        };
+        rgb.input = Tensor {
+            name: "rgb".into(),
+            channels: 3,
+        };
+        assert!(rgb.check().is_ok());
+        rgb.input.channels = 1;
+        assert!(rgb.check().is_err());
+        rgb.input.channels = 3;
+        rgb.output.channels = 3;
+        assert!(rgb.check().is_err());
     }
 
     #[test]

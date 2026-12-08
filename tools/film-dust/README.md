@@ -112,8 +112,9 @@ $D inventory-camera --inventory WORK/inventory.json \
 $D split --inventory WORK/inventory.json --out WORK/split.json
 
 # 3. Canonical model inputs for every frame; infrared analysis and registration
-#    for frames with an infrared plane.
-$D prepare --inventory WORK/inventory.json --work WORK
+#    for frames with an infrared plane. Add `--visible` to also save 16-bit RGB
+#    `visible.npy` for 3-channel IR training.
+$D prepare --inventory WORK/inventory.json --work WORK [--visible]
 
 # 4. Clean scene sources for synthesis: digital camera RAWs, one partition per shoot.
 $D develop-sources --out WORK/sources --assign \
@@ -124,10 +125,13 @@ $D grain-calibrate --work WORK --inventory WORK/inventory.json --kind silver-bw 
 $D grain-calibrate --work WORK --inventory WORK/inventory.json --kind camera-bw --out WORK/grain-camera.json
 
 # 6. Synthetic pairs: clean scene → negative → grain → dust (training and validation).
+#    Pass `--color` for 3-channel colour negative pairs.
 $D synthesize --out WORK/synth/scanner-train --partition train --count 3000 --seed 11 \
    --sources WORK/sources --grain-calibration WORK/grain-silver.json --jobs 24
 $D synthesize --out WORK/synth/camera-train --partition train --count 3000 --seed 13 \
    --sources WORK/sources --grain-calibration WORK/grain-camera.json --defect-scale 0.3 0.45 --jobs 24
+$D synthesize --color --out WORK/synth/color-scanner-train --partition train --count 2000 --seed 91 \
+   --sources WORK/sources --grain-calibration WORK/grain-color.json --jobs 24
 
 # 7. Labels from infrared, for training frames with a usable plane.
 $D label --work WORK --sheets

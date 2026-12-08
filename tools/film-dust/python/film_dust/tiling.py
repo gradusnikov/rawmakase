@@ -40,16 +40,16 @@ def weights(tile: int, index: int, count: int, overlap: int) -> np.ndarray:
 
 
 def tile_input(image: np.ndarray, x0: int, y0: int, tile: int) -> np.ndarray:
-    h, w = image.shape
+    h, w = image.shape[:2]
     ys = mirror(np.arange(y0, y0 + tile), h)
     xs = mirror(np.arange(x0, x0 + tile), w)
-    return image[np.ix_(ys, xs)]
+    return image[np.ix_(ys, xs)] if image.ndim == 2 else image[ys[:, None], xs[None, :]]
 
 
 def run_frame(model: Callable[[np.ndarray], np.ndarray], image: np.ndarray, tile: int,
               overlap: int) -> np.ndarray:
-    """`model` (tile float32 → confidence float32) run over `image` and blended."""
-    h, w = image.shape
+    """`model` (tile float32 H×W or H×W×C → confidence float32 H×W) run over `image` and blended."""
+    h, w = image.shape[:2]
     xs, ys = positions(w, tile, overlap), positions(h, tile, overlap)
     total = np.zeros((h, w), np.float32)
     weight = np.zeros((h, w), np.float32)

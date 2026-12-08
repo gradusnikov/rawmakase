@@ -132,7 +132,7 @@ enum Command {
         #[arg(long, default_value_t = offline::MAX_COVERAGE)]
         max_coverage: f32,
     },
-    /// Runs a pack's network on one float32 tensor (H×W) for parity checks.
+    /// Runs a pack's network on one float32 tensor (H×W or H×W×3) for parity checks.
     RunTensor {
         #[arg(long)]
         model: PathBuf,
@@ -155,7 +155,7 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Adds the renderer's grain to a float32 H×W image in the sRGB-curve encoding.
+    /// Adds the renderer's grain to a float32 H×W or H×W×3 image in the sRGB-curve encoding.
     Grain {
         #[arg(long)]
         input: PathBuf,
@@ -518,8 +518,13 @@ fn predict(
     let (scan, gain) = read_input(input, camera)?;
     std::fs::create_dir_all(out)?;
     let (w, h) = (scan.width as usize, scan.height as usize);
-    let values = intensity::from_samples(&scan.samples, scan.channels)
-        .context("the scan's samples are not whole pixels")?;
+    let input_channels = model.pack().contract.input.channels;
+    let values = match input_channels {
+        1 => intensity::from_samples(&scan.samples, scan.channels),
+        3 => intensity::rgb_from_samples(&scan.samples, scan.channels),
+        other => bail!("unsupported model input channel count {other}"),
+    }
+    .context("the scan's samples are not whole pixels")?;
     let tiling = model.pack().contract.tiling;
     let mut confidence = vec![0u16; w * h];
     let mut floats = if float { vec![0f32; w * h] } else { Vec::new() };
@@ -531,6 +536,7 @@ fn predict(
             values: &values,
             width: w,
             height: h,
+            channels: input_channels,
         },
         tiling,
         Cancel::NEVER,
@@ -558,12 +564,25 @@ fn predict(
     if float {
         npy::write(&out.join("confidence.npy"), &[h, w], &floats)?;
     }
+    let overlay_grey;
+    let overlay_values: &[f32] = if input_channels == 1 {
+        &values
+    } else {
+        overlay_grey = intensity::from_samples(&scan.samples, scan.channels)
+            .context("the scan's samples are not whole pixels")?;
+        &overlay_grey
+    };
     save_atomic(
-        &overlay(&values, buffer.as_raw(), w, h, threshold)?,
+        &overlay(overlay_values, buffer.as_raw(), w, h, threshold)?,
         &out.join("overlay.png"),
     )?;
     let pack = model.pack();
     let mut info = meta(&scan, input);
+    info["preprocessing"] = json!({
+        "name": pack.contract.preprocessing.name,
+        "version": pack.contract.preprocessing.version,
+        "input_channels": input_channels,
+    });
     info["prediction"] = json!({
         "model": {
             "id": pack.contract.id,
@@ -902,15 +921,36 @@ fn run_tensor(
 ) -> Result<()> {
     let mut model = load_model(pack_dir, args)?;
     let (shape, data) = npy::read::<f32>(input)?;
-    let [h, w] = shape[..] else {
-        bail!("the tensor must be H×W, not {shape:?}");
+    let (h, w, channels) = match shape[..] {
+        [h, w] => (h, w, 1),
+        [h, w, 3] => (h, w, 3),
+        _ => bail!("the tensor must be H×W or H×W×3, not {shape:?}"),
+    };
+    let expected = model.pack().contract.input.channels;
+    if channels != expected {
+        bail!("the tensor has {channels} channel(s), but the model expects {expected}");
+    }
+    let planar: Vec<f32> = if channels == 3 {
+        let plane = w * h;
+        let mut buf = vec![0f32; 3 * plane];
+        let (r, gb) = buf.split_at_mut(plane);
+        let (g, b) = gb.split_at_mut(plane);
+        for (i, p) in data.as_chunks::<3>().0.iter().enumerate() {
+            r[i] = p[0];
+            g[i] = p[1];
+            b[i] = p[2];
+        }
+        buf
+    } else {
+        data
     };
     let output = match tiled {
         true => {
             let tiling = model.pack().contract.tiling;
-            tiler::run_frame(
+            tiler::run_frame_channels(
                 &mut model,
-                &data,
+                &planar,
+                channels,
                 w,
                 h,
                 tiling,
@@ -918,7 +958,7 @@ fn run_tensor(
                 &mut |_, _| {},
             )?
         }
-        false => model.run_tensor(&data, w, h, Cancel::NEVER)?,
+        false => model.run_tensor(&planar, w, h, Cancel::NEVER)?,
     };
     npy::write(out, &[h, w], &output)
 }
@@ -933,23 +973,59 @@ fn grain(
     edge: Option<f32>,
 ) -> Result<()> {
     let (shape, mut data) = npy::read::<f32>(input)?;
-    let [h, w] = shape[..] else {
-        bail!("the image must be H×W, not {shape:?}");
-    };
-    let edge = edge.unwrap_or(w.max(h) as f32);
-    add_grain_encoded(
-        &mut data,
-        w as u32,
-        h as u32,
-        edge,
-        GrainSettings {
-            amount,
-            size,
-            roughness,
-            seed,
-        },
-    );
-    npy::write(out, &[h, w], &data)
+    match shape[..] {
+        [h, w] => {
+            let edge = edge.unwrap_or(w.max(h) as f32);
+            add_grain_encoded(
+                &mut data,
+                w as u32,
+                h as u32,
+                edge,
+                GrainSettings {
+                    amount,
+                    size,
+                    roughness,
+                    seed,
+                },
+            );
+            npy::write(out, &[h, w], &data)
+        }
+        [h, w, 3] => {
+            let edge = edge.unwrap_or(w.max(h) as f32);
+            let plane_len = w * h;
+            let mut planes = [
+                vec![0f32; plane_len],
+                vec![0f32; plane_len],
+                vec![0f32; plane_len],
+            ];
+            for (i, p) in data.as_chunks::<3>().0.iter().enumerate() {
+                planes[0][i] = p[0];
+                planes[1][i] = p[1];
+                planes[2][i] = p[2];
+            }
+            for (c, plane) in planes.iter_mut().enumerate() {
+                add_grain_encoded(
+                    plane,
+                    w as u32,
+                    h as u32,
+                    edge,
+                    GrainSettings {
+                        amount,
+                        size,
+                        roughness,
+                        seed: seed.wrapping_add(c as u32),
+                    },
+                );
+            }
+            for (i, p) in data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                p[0] = planes[0][i];
+                p[1] = planes[1][i];
+                p[2] = planes[2][i];
+            }
+            npy::write(out, &[h, w, 3], &data)
+        }
+        _ => bail!("the image must be H×W or H×W×3, not {shape:?}"),
+    }
 }
 
 fn develop_source(input: &Path, out: &Path) -> Result<()> {
@@ -973,4 +1049,29 @@ fn develop_source(input: &Path, out: &Path) -> Result<()> {
             "clipped_pixels": clipped.iter().filter(|c| **c != 0).count(),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grain_supports_three_channel_rgb_tensors() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("in.npy");
+        let dst = dir.path().join("out.npy");
+        let (h, w) = (32, 24);
+        let input = vec![0.5f32; h * w * 3];
+        npy::write(&src, &[h, w, 3], &input).unwrap();
+        grain(&src, &dst, 0.5, 0.3, 0.5, 7, Some(512.)).unwrap();
+        let (shape, out) = npy::read::<f32>(&dst).unwrap();
+        assert_eq!(shape, [h, w, 3]);
+        assert!(out.iter().all(|v| (0. ..=1.).contains(v)));
+        // Independent seeds per channel produce distinct R, G, B grain planes.
+        let r: Vec<f32> = out.as_chunks::<3>().0.iter().map(|p| p[0]).collect();
+        let g: Vec<f32> = out.as_chunks::<3>().0.iter().map(|p| p[1]).collect();
+        let b: Vec<f32> = out.as_chunks::<3>().0.iter().map(|p| p[2]).collect();
+        assert_ne!(r, g);
+        assert_ne!(g, b);
+    }
 }
