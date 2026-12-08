@@ -121,8 +121,10 @@ def get(url):
         return r.read()
 
 
-def post(base, index, body, session, identity, token=None, headers=None):
-    req = urllib.request.Request(f"{base}/api/region/{index}/label?reviewed=1&identity={identity}", data=body,
+def post(base, index, body, session, identity, token=None, headers=None, label=None):
+    if label is None:
+        label = json.loads(get(f"{base}/api/region/{index}/meta"))["label_sha256"]
+    req = urllib.request.Request(f"{base}/api/region/{index}/label?reviewed=1&identity={identity}&label={label}", data=body,
                                  method="POST", headers={"X-Annotate-Token": token or session.token, **(headers or {})})
     return urllib.request.urlopen(req)
 
@@ -269,3 +271,26 @@ def test_a_region_redefined_on_disk_is_not_certified(server, work):
     with pytest.raises(urllib.error.HTTPError) as e:
         post(base, 0, np.zeros(512 * 512, np.uint8).tobytes(), session, meta["identity"])
     assert e.value.code == 409
+
+
+
+def test_a_page_left_open_never_overwrites_a_newer_label(server, work):
+    """A label written after the page loaded it (by another page, or by hand) is not
+    overwritten by the stale page's save, draft or review."""
+    base, session = server
+    path, _ = work
+    meta = json.loads(get(base + "/api/region/0/meta"))
+    loaded = meta["label_sha256"]
+    newer = np.zeros((512, 512), np.uint8)
+    newer[10:20, 10:20] = 2
+    annotate.save_label(path / "regions/validation/annotations" / f"{meta['id']}.label.png", newer, 512)
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(base, 0, np.zeros(512 * 512, np.uint8).tobytes(), session, meta["identity"], label=loaded)
+    assert e.value.code == 409
+    kept = np.asarray(Image.open(path / "regions/validation/annotations" / f"{meta['id']}.label.png"))
+    assert np.array_equal(kept, newer)
+    # Reloaded, the save goes through, and the next save chains on its returned digest.
+    fresh = json.loads(get(base + "/api/region/0/meta"))["label_sha256"]
+    res = json.loads(post(base, 0, newer.tobytes(), session, meta["identity"], label=fresh).read())
+    assert res["status"] == "reviewed"
+    post(base, 0, newer.tobytes(), session, meta["identity"], label=res["label_sha256"])

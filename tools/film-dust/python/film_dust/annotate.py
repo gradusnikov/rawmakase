@@ -166,7 +166,12 @@ class Session:
                 "frame_size": [w, h], "context": [cx0, cy0, cx1, cy1], "overview_scale": scale,
                 "white": white_point(self.work, r["frame"], self.stamp(r["frame"])), "count": len(self.items),
                 "starter": self.starter, "status": crops.review_status(self.regions_dir, [r])[r["id"]],
-                "identity": self.identity(r)}
+                "identity": self.identity(r), "label_sha256": self.label_digest(r)}
+
+    def label_digest(self, r: dict) -> str:
+        """The label file's digest as it is on disk now ("" when there is none)."""
+        p = self.label_path(r)
+        return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
     def context(self, index: int) -> bytes:
         r = self.item(index)
@@ -182,7 +187,8 @@ class Session:
         r = self.item(index)
         return np.ascontiguousarray(crops.check_label(self.label_path(r), r["size"]), np.uint8).tobytes()
 
-    def save(self, index: int, body: bytes, reviewed: bool, identity: str, client: str = "") -> dict:
+    def save(self, index: int, body: bytes, reviewed: bool, identity: str, client: str = "",
+             label_sha256: str | None = None) -> dict:
         r = self.item(index)
         label = np.frombuffer(body, np.uint8)
         if label.size != r["size"] ** 2:
@@ -195,6 +201,11 @@ class Session:
             if identity != self.identity(r) or current is None or self.identity(current) != identity:
                 raise Stale(f"{r['id']} or its frame's source changed since the page loaded it: restart the tool "
                             f"and reload the region")
+            # The label itself must still be the one the page loaded (or last saved): a page
+            # left open must never overwrite a label written since by anyone else.
+            if label_sha256 is None or label_sha256 != self.label_digest(r):
+                raise Stale(f"{r['id']}'s label changed on disk since this page loaded it: reload the region "
+                            f"(your unsaved edits on it are not kept)")
             save_label(self.label_path(r), label.reshape(r["size"], r["size"]).copy(), r["size"])
             if reviewed:
                 crops.mark_reviewed(self.regions_dir, [r["id"]], self.reviewer)
@@ -205,7 +216,7 @@ class Session:
                 log.write(json.dumps({"time": dt.datetime.now().isoformat(timespec="seconds"), "region": r["id"],
                                       "reviewer": self.reviewer, "reviewed": reviewed, "client": client,
                                       "defect_px": int(counts[1]), "ignore_px": int(counts[2])}) + "\n")
-        return {"status": crops.review_status(self.regions_dir, [r])[r["id"]]}
+            return {"status": crops.review_status(self.regions_dir, [r])[r["id"]], "label_sha256": self.label_digest(r)}
 
     def grow(self, index: int, x: int, y: int, tolerance: float) -> bytes:
         """Click-to-grow at region coordinates (x, y): a mask of the region's size."""
@@ -348,7 +359,7 @@ def handler(session: Session):
                         return self.send(400, json.dumps({"error": f"a label is {r['size'] ** 2} bytes"}).encode())
                     body = self.rfile.read(length)
                     result = session.save(int(parts[2]), body, q.get("reviewed") == "1", q.get("identity", ""),
-                                          self.headers.get("User-Agent", "")[:120])
+                                          self.headers.get("User-Agent", "")[:120], q.get("label"))
                     return self.send(200, json.dumps(result).encode())
                 self.send(404, b'{"error": "not found"}')
             except Stale as e:

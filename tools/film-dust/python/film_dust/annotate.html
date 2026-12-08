@@ -383,12 +383,12 @@ mini.addEventListener("click", e => {
 // whether that is still all there is (no edit made while it was in flight).
 async function save(reviewed, quiet) {
   const idx = S.index, id = S.loadId, rev = S.rev, body = S.label.slice();
-  const r = await api(`/api/region/${idx}/label?reviewed=${reviewed ? 1 : 0}&identity=${S.meta.identity}`,
+  const r = await api(`/api/region/${idx}/label?reviewed=${reviewed ? 1 : 0}&identity=${S.meta.identity}&label=${S.meta.label_sha256}`,
                       { method: "POST", body, headers: { "X-Annotate-Token": TOKEN } });
   const res = await r.json();
   S.queue[idx].status = res.status;
   const current = id === S.loadId && rev === S.rev;
-  if (id === S.loadId) { S.meta.status = res.status; if (current) S.dirty = false; setStatus(S.meta.status); }
+  if (id === S.loadId) { S.meta.status = res.status; S.meta.label_sha256 = res.label_sha256; if (current) S.dirty = false; setStatus(S.meta.status); }
   renderQueue();
   if (!quiet) toast(reviewed ? "Saved and marked reviewed" : "Draft saved");
   return current;
