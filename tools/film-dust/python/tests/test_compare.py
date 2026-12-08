@@ -32,3 +32,20 @@ def test_after_removes_a_detected_speck_and_before_keeps_it(tmp_path):
     assert after.shape == (40, 40)
     assert before[20:26, 20:26].mean() > after[20:26, 20:26].mean() + 50     # the speck (light in the positive) is gone
     assert d.healed[(f, "m")][2]["regions"] == 1
+
+
+def test_a_view_wider_than_the_frame_keeps_its_geometry(tmp_path):
+    f = "roll/a"
+    (tmp_path / "split.json").write_text(json.dumps({"frames": {f: "validation"}, "groups": {}}))
+    x = np.full((600, 800), 0.2, np.float32)
+    x[480:] = 0.8                                                         # clear film: the white point
+    (tmp_path / "canonical" / f).mkdir(parents=True)
+    np.save(tmp_path / "canonical" / f / "intensity.npy", x)
+    (tmp_path / "preds" / "m" / f).mkdir(parents=True)
+    tifffile.imwrite(tmp_path / "preds" / "m" / f / "confidence.tif", np.zeros((600, 800), np.uint16))
+    d = compare.Frames(tmp_path, "validation")
+    # Fit in a 1000×600 viewport: scale 1, origin (-100, 0); the frame sits at left 100.
+    img = np.asarray(Image.open(io.BytesIO(d.view(f, "m", "before", -100, 0, 1000, 600, 1000, False))).convert("L"))
+    assert img.shape == (600, 1000)
+    assert img[:, :100].max() < 30 and img[:, 900:].max() < 30          # dark outside the frame
+    assert img[:450, 100:900].min() > 30                                 # the whole frame, nothing cropped

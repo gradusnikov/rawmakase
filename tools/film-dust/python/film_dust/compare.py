@@ -72,40 +72,47 @@ class Frames:
         return self.healed[key]
 
     def view(self, frame: str, model: str, mode: str, x0: int, y0: int, w: int, h: int, out_w: int, outline: bool) -> bytes:
-        """The part [x0, x0+w) × [y0, y0+h) of the frame, before or after, as a PNG `out_w` wide."""
+        """Exactly the rectangle [x0, x0+w) × [y0, y0+h) of the frame (any part outside it
+        dark), before or after, as a PNG `out_w` wide: the page places it where it asked."""
         src = self.intensity(frame)
         H, W = src.shape
-        x0, y0 = max(0, min(x0, W - 1)), max(0, min(y0, H - 1))
-        w, h = max(1, min(w, W - x0)), max(1, min(h, H - y0))
+        w, h, out_w = max(1, w), max(1, h), max(1, out_w)
+        k = out_w / w                                   # output pixels per frame pixel
+        canvas = Image.new("RGB", (out_w, max(1, round(h * k))), (17, 17, 17))
+        cx0, cy0, cx1, cy1 = max(0, x0), max(0, y0), min(W, x0 + w), min(H, y0 + h)
+        if cx1 <= cx0 or cy1 <= cy0:
+            buf = io.BytesIO()
+            canvas.save(buf, "PNG")
+            return buf.getvalue()
         mask = None
         if mode == "after" or outline:
             healed, mask, _ = self.heal(frame, model)
             if mode == "after":
                 src = healed
-        s = max(1, int(w // max(out_w, 1)))
-        hh, ww = (h // s) * s, (w // s) * s
-        part = np.asarray(src[y0:y0 + hh, x0:x0 + ww], np.float32)
+        s = max(1, int(1 / k))                          # block-average when zoomed out
+        hh, ww = ((cy1 - cy0) // s) * s or s, ((cx1 - cx0) // s) * s or s
+        part = np.asarray(src[cy0:cy0 + hh, cx0:cx0 + ww], np.float32)
+        hh, ww = part.shape
+        hh, ww = (hh // s) * s, (ww // s) * s
+        part = part[:hh, :ww]
         if s > 1:
             part = part.reshape(hh // s, s, ww // s, s).mean((1, 3))
         pos = 1 - np.clip(part / self.white(frame), 0, 1) ** (1 / 2.2)
         img = Image.fromarray((np.clip(pos, 0, 1) * 255).astype(np.uint8)).convert("RGB")
-        out_h = max(1, round(out_w * hh / ww))
-        img = img.resize((out_w, out_h), Image.NEAREST if s == 1 and out_w > ww else Image.BILINEAR)
+        size = (max(1, round(ww * k)), max(1, round(hh * k)))
+        img = img.resize(size, Image.NEAREST if k >= 1 else Image.BILINEAR)
         if outline and mask is not None:
-            m = mask[y0:y0 + hh, x0:x0 + ww]
-            if s > 1:
-                m = m.reshape(hh // s, s, ww // s, s).any((1, 3))
+            m = mask[cy0:cy0 + hh, cx0:cx0 + ww]
             lab, n = ndimage.label(m)
             d = ImageDraw.Draw(img)
-            k = out_w / m.shape[1]
             for sl in ndimage.find_objects(lab):
                 if sl is None:
                     continue
-                r = 3
-                d.rectangle([sl[1].start * k - r, sl[0].start * k - r, sl[1].stop * k + r, sl[0].stop * k + r],
+                d.rectangle([sl[1].start * k - 3, sl[0].start * k - 3, sl[1].stop * k + 3, sl[0].stop * k + 3],
                             outline=(255, 50, 50), width=2)
+        canvas.paste(img, (round((cx0 - x0) * k), round((cy0 - y0) * k)))
         buf = io.BytesIO()
-        img.save(buf, "PNG")
+        canvas.save(buf, "PNG")
         return buf.getvalue()
 
 

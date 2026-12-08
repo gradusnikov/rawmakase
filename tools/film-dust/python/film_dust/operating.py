@@ -64,6 +64,37 @@ def detections(confidence: np.ndarray, intensity: np.ndarray, op: OperatingPoint
     return np.isin(lab, idx[keep])
 
 
+PROVENANCE = "provenance.json"
+
+
+def record_prediction(confidence_path: Path, pack: Path, prepared: Path) -> dict:
+    """Binds a saved confidence map to what made it: the pack's digest, the frame's prepared
+    source stamp, and the confidence file's own digest."""
+    doc = {"pack": str(Path(pack).resolve()), "pack_sha256": pack_digest(pack),
+           "prepared_sha256": hashlib.sha256(Path(prepared).read_bytes()).hexdigest() if Path(prepared).exists() else None,
+           "confidence_sha256": hashlib.sha256(Path(confidence_path).read_bytes()).hexdigest()}
+    (Path(confidence_path).parent / PROVENANCE).write_text(json.dumps(doc, indent=1) + "\n")
+    return doc
+
+
+def verify_prediction(pred_dir: Path, op: "OperatingPoint", prepared: Path) -> None:
+    """Refuses a confidence map not recorded as made by the operating point's pack from the
+    frame's current prepared source, or changed since."""
+    d = Path(pred_dir)
+    rec = d / PROVENANCE
+    conf = next((p for p in (d / "confidence.tif", d / "confidence.npy") if p.exists()), None)
+    if conf is None or not rec.exists():
+        raise SystemExit(f"{d}: no confidence with its provenance")
+    doc = json.loads(rec.read_text())
+    if doc.get("pack_sha256") != op.pack_sha256:
+        raise SystemExit(f"{d}: made by another pack than the operating point's")
+    if doc.get("confidence_sha256") != hashlib.sha256(conf.read_bytes()).hexdigest():
+        raise SystemExit(f"{d}: the confidence changed since it was recorded")
+    stamp = hashlib.sha256(Path(prepared).read_bytes()).hexdigest() if Path(prepared).exists() else None
+    if doc.get("prepared_sha256") != stamp:
+        raise SystemExit(f"{d}: made from another preparation of the frame")
+
+
 def load(path: Path, verify: bool = True) -> OperatingPoint:
     """A frozen operating point, its pack checked against the recorded digest."""
     op = OperatingPoint(**json.loads(Path(path).read_text()))

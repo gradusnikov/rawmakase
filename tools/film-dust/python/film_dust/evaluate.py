@@ -167,6 +167,9 @@ def evaluate(regions_path: Path, annotations: Path, split_path: Path, prediction
         ann = np.asarray(Image.open(annotations / f"{r['id']}.label.png"))
         if r["frame"] not in cache:
             if predictions is not None:
+                if op is not None:
+                    from . import operating
+                    operating.verify_prediction(predictions / r["frame"], op, canonical / r["frame"] / "prepared.json")
                 cache = {r["frame"]: read_confidence(predictions, r["frame"])}
             elif op is not None:
                 raise SystemExit("an operating point needs --predictions")

@@ -319,8 +319,10 @@ Model `r4-mixed` (round 4: 70% FILM-AA exemplar shapes, joint scanner and camera
 training) at a frozen operating point (`operating-point-v1.json`, `operating.py`):
 confidence 0.5, and a detection kept only when its darkest pixel lies at least 4 local
 grain deviations below its background. Chosen on the 228 annotated validation regions
-(142 HP5 on 71 frames in 2 rolls, 86 camera on 43 frames in 3 rolls; 290 annotated
-defects after water stains and an undecidable stroke were set to ignore):
+(142 HP5 on 71 frames in 2 rolls, 86 camera on 43 frames in 3 rolls; 275 annotated
+defect components after water stains and an undecidable stroke were set to ignore, of
+which the scorer counts 254 — 61 HP5, 193 camera — clear of the regions' edges and of
+ignored pixels):
 
 | | HP5 recall | HP5 false / MP | Camera recall | Camera false / MP |
 |---|---|---|---|---|

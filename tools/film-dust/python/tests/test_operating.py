@@ -69,6 +69,15 @@ def test_evaluation_scores_the_operating_points_detections(tmp_path):
     operating.freeze(tmp_path / "op.json", pack, 0.5, 4.0, "")
     args = (rd / "regions.json", rd / "annotations", work / "split.json", work / "preds", work / "canonical", 0.5, 8, 3.0)
     raw = evaluate.evaluate(*args)
+    with pytest.raises(SystemExit):                                      # no provenance: refused
+        evaluate.evaluate(*args, operating_point=tmp_path / "op.json")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "model.onnx").write_bytes(b"another model")
+    operating.record_prediction(work / "preds" / f / "confidence.npy", other, work / "canonical" / f / "prepared.json")
+    with pytest.raises(SystemExit):                                      # another pack's prediction: refused
+        evaluate.evaluate(*args, operating_point=tmp_path / "op.json")
+    operating.record_prediction(work / "preds" / f / "confidence.npy", pack, work / "canonical" / f / "prepared.json")
     filtered = evaluate.evaluate(*args, operating_point=tmp_path / "op.json")
     assert raw["overall"]["found"] == filtered["overall"]["found"] == 1
     assert raw["overall"]["false"] == 1 and filtered["overall"]["false"] == 0

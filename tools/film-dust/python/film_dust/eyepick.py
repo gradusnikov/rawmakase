@@ -12,6 +12,7 @@ import io
 import json
 import os
 import secrets
+import threading
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -47,10 +48,29 @@ def thumbnail(work: Path, frame: str) -> tuple[bytes, int]:
     return buf.getvalue(), s
 
 
+_PICKS_LOCK = threading.Lock()
+
+
 def write_picks(path: Path, picks: dict) -> None:
-    tmp = path.with_name(path.name + ".partial")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.partial")
     tmp.write_text(json.dumps(picks, indent=1, sort_keys=True) + "\n")
     os.replace(tmp, path)
+
+
+def groups_of(eyes: list[tuple[int, int]], size: int, margin: int = 48) -> list[list[tuple[int, int]]]:
+    """Eyes grouped into boxes: an eye joins a group only if the group, with it, still fits a
+    `size` box with `margin` pixels of context on every side; otherwise it starts its own."""
+    room = size - 2 * margin
+    groups: list[list[tuple[int, int]]] = []
+    for p in eyes:
+        for g in groups:
+            xs, ys = [q[0] for q in g] + [p[0]], [q[1] for q in g] + [p[1]]
+            if max(xs) - min(xs) <= room and max(ys) - min(ys) <= room:
+                g.append(p)
+                break
+        else:
+            groups.append([p])
+    return groups
 
 
 def regions(work: Path, partition: str = "validation", size: int = crops.SIZE, merge: int = 300) -> dict:
@@ -68,14 +88,7 @@ def regions(work: Path, partition: str = "validation", size: int = crops.SIZE, m
     result = []
     for frame in sorted(picks):
         eyes = [tuple(p) for p in picks[frame].get("eyes", [])]
-        groups: list[list[tuple[int, int]]] = []
-        for p in eyes:
-            for g in groups:
-                if any(np.hypot(p[0] - q[0], p[1] - q[1]) <= merge for q in g):
-                    g.append(p)
-                    break
-            else:
-                groups.append([p])
+        groups = groups_of(eyes, size)
         if not groups:
             continue
         intensity = np.load(work / "canonical" / frame / "intensity.npy", mmap_mode="r")
@@ -85,6 +98,8 @@ def regions(work: Path, partition: str = "validation", size: int = crops.SIZE, m
             cx, cy = np.mean([p[0] for p in g]), np.mean([p[1] for p in g])
             x = int(np.clip(cx - size // 2, 0, w - size))
             y = int(np.clip(cy - size // 2, 0, h - size))
+            # Every eye of the group lies inside its box (the frame's edge allowing).
+            assert all(x <= a < x + size and y <= b < y + size for a, b in g), (frame, g)
             chosen.append({"frame": frame, "x": x, "y": y, "size": size, "stratum": "eye", "id": f"{frame}-eye{k}",
                            "eyes": [[int(a), int(b)] for a, b in g]})
         crops.write_templates(chosen, intensity, out / "annotations")
@@ -95,6 +110,54 @@ def regions(work: Path, partition: str = "validation", size: int = crops.SIZE, m
                    "iris and catchlights"}
     path.write_text(json.dumps(doc, indent=2) + "\n")
     return doc
+
+
+def uncovered(doc: dict, picks: dict) -> dict[str, list[tuple[int, int]]]:
+    """Picked eyes outside every region of `doc`, by frame."""
+    out: dict[str, list[tuple[int, int]]] = {}
+    for frame, rec in picks.items():
+        boxes = [r for r in doc["regions"] if r["frame"] == frame]
+        for a, b in rec.get("eyes", []):
+            if not any(r["x"] <= a < r["x"] + r["size"] and r["y"] <= b < r["y"] + r["size"] for r in boxes):
+                out.setdefault(frame, []).append((a, b))
+    return out
+
+
+def extend(work: Path, partition: str = "validation") -> dict:
+    """Adds regions for picked eyes no region holds (grouped as `regions` groups them), leaving
+    the existing regions, labels and reviews as they are; records the extension."""
+    out = work / "regions" / f"eyes-{partition}"
+    path = out / "regions.json"
+    doc = json.loads(path.read_text())
+    picks = json.loads((out / PICKS).read_text())
+    missing = uncovered(doc, picks)
+    size = doc["size"]
+    added = []
+    for frame, eyes in sorted(missing.items()):
+        intensity = np.load(work / "canonical" / frame / "intensity.npy", mmap_mode="r")
+        h, w = intensity.shape
+        taken = {r["id"] for r in doc["regions"]}
+        k = 0
+        chosen = []
+        for g in groups_of(eyes, size):
+            while f"{frame}-eye{k}" in taken:
+                k += 1
+            cx, cy = np.mean([p[0] for p in g]), np.mean([p[1] for p in g])
+            x = int(np.clip(cx - size // 2, 0, w - size))
+            y = int(np.clip(cy - size // 2, 0, h - size))
+            assert all(x <= a < x + size and y <= b < y + size for a, b in g), (frame, g)
+            chosen.append({"frame": frame, "x": x, "y": y, "size": size, "stratum": "eye", "id": f"{frame}-eye{k}",
+                           "eyes": [[int(a), int(b)] for a, b in g]})
+            taken.add(f"{frame}-eye{k}")
+        crops.write_templates(chosen, intensity, out / "annotations")
+        added += chosen
+    if added:
+        doc["regions"] = doc["regions"] + added
+        doc.setdefault("extensions", []).append({"added": dt.datetime.now().isoformat(timespec="seconds"),
+                                                 "regions": len(added), "reason": "picked eyes outside every region"})
+        write_picks(path, doc)
+    assert not uncovered(doc, picks)
+    return {**doc, "added": added}
 
 
 PAGE = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Where are the eyes?</title>
@@ -108,21 +171,25 @@ button{font:inherit;padding:6px 14px;margin:4px;background:#323640;color:#e4e6ea
 <div id="help">Click the centre of every eye you can see (both eyes of a face: two clicks). Click a dot to remove it. Faces too small to tell an eye: skip them.</div>
 <script>
 const T=document.querySelector('meta[name=t]').content, c=document.getElementById('c'), g=c.getContext('2d');
-let F=[], i=0, eyes=[], img=new Image(), scale=1, busy=false;
+let F=[], i=0, eyes=[], img=new Image(), scale=1, busy=false, gen=0, ready=false;
 async function load(){ F=await (await fetch('/api/frames')).json(); i=Math.max(0,F.findIndex(f=>!f.checked)); show(); }
 function bar(){ const n=F.filter(f=>f.checked).length; document.getElementById('bar').textContent=`${i+1}/${F.length}  ${F[i].frame}  ·  checked ${n}/${F.length}  ·  eyes here ${eyes.length}`; }
 function draw(){ g.drawImage(img,0,0); g.lineWidth=3; for(const [x,y] of eyes){ g.strokeStyle='#ff3030'; g.beginPath(); g.arc(x/scale,y/scale,10,0,7); g.stroke(); } bar(); }
-async function show(){ const f=F[i]; eyes=(f.eyes||[]).map(p=>p.slice()); const r=await fetch(`/api/frame/${i}/thumb`); scale=+r.headers.get('X-Scale');
-  img=new Image(); img.onload=()=>{c.width=img.width;c.height=img.height;draw();}; img.src=URL.createObjectURL(await r.blob()); }
-c.onclick=e=>{ const k=c.width/c.getBoundingClientRect().width, x=e.offsetX*k*scale, y=e.offsetY*k*scale;
+// Only the latest load may show its image; clicks wait until it is shown.
+async function show(){ const my=++gen, k=i, f=F[k]; ready=false; eyes=(f.eyes||[]).map(p=>p.slice());
+  const r=await fetch(`/api/frame/${k}/thumb`); const s=+r.headers.get('X-Scale'); const b=await r.blob(); if(my!==gen) return;
+  const im=new Image(); im.onload=()=>{ if(my!==gen) return; img=im; scale=s; c.width=im.width; c.height=im.height; ready=true; draw(); }; im.src=URL.createObjectURL(b); }
+c.onclick=e=>{ if(!ready||busy) return; const k=c.width/c.getBoundingClientRect().width, x=e.offsetX*k*scale, y=e.offsetY*k*scale;
   const near=eyes.findIndex(([a,b])=>Math.hypot(a-x,b-y)<14*scale); if(near>=0) eyes.splice(near,1); else eyes.push([Math.round(x),Math.round(y)]); draw(); };
-async function save(list){ if(busy)return; busy=true; try{ const r=await fetch(`/api/frame/${i}/eyes`,{method:'POST',headers:{'X-Token':T,'Content-Type':'application/json'},body:JSON.stringify(list)});
-  if(!r.ok){alert((await r.json()).error);return;} F[i].checked=true; F[i].eyes=list; const n=F.findIndex((f,k)=>k>i&&!f.checked); i=n>=0?n:Math.min(i+1,F.length-1); await show(); } finally{busy=false;} }
+// One save at a time, for the frame shown when it started; nothing moves while it runs.
+async function save(list){ if(busy||!ready)return; busy=true; const k=i; try{ const r=await fetch(`/api/frame/${k}/eyes`,{method:'POST',headers:{'X-Token':T,'Content-Type':'application/json'},body:JSON.stringify(list)});
+  if(!r.ok){alert((await r.json()).error);return;} F[k].checked=true; F[k].eyes=list; const n=F.findIndex((f,j)=>j>k&&!f.checked); i=n>=0?n:Math.min(k+1,F.length-1); await show(); } finally{busy=false;} }
+function go(j){ if(busy) return; i=j; show(); }
 document.getElementById('save').onclick=()=>save(eyes); document.getElementById('none').onclick=()=>save([]);
-document.getElementById('prev').onclick=()=>{if(i>0){i--;show();}};
-document.getElementById('next').onclick=()=>{const n=F.findIndex((f,k)=>k>i&&!f.checked); if(n>=0){i=n;show();}};
+document.getElementById('prev').onclick=()=>{if(i>0)go(i-1);};
+document.getElementById('next').onclick=()=>{const n=F.findIndex((f,k)=>k>i&&!f.checked); if(n>=0)go(n);};
 addEventListener('keydown',e=>{ if(e.repeat)return; const k=e.key.toLowerCase(); if(k==='enter')save(eyes); else if(k==='x')save([]);
-  else if(k==='p'&&i>0){i--;show();} else if(k==='n'){const n=F.findIndex((f,j)=>j>i&&!f.checked); if(n>=0){i=n;show();}} });
+  else if(k==='p'&&i>0){go(i-1);} else if(k==='n'){const n=F.findIndex((f,j)=>j>i&&!f.checked); if(n>=0)go(n);} });
 load();
 </script></body></html>"""
 
@@ -185,9 +252,11 @@ def serve(work: Path, partition: str = "validation", port: int = 8767) -> None:
                 if not (isinstance(eyes, list) and all(isinstance(p, list) and len(p) == 2 and
                                                        all(isinstance(v, int) for v in p) for p in eyes)):
                     return self.send(400, b'{"error": "eyes must be [[x, y], ...] in frame pixels"}')
-                picks = json.loads(path.read_text()) if path.exists() else {}
-                picks[frame] = {"checked": True, "eyes": eyes, "time": dt.datetime.now().isoformat(timespec="seconds")}
-                write_picks(path, picks)
+                # Read, change and publish under one lock: two saves never lose each other.
+                with _PICKS_LOCK:
+                    picks = json.loads(path.read_text()) if path.exists() else {}
+                    picks[frame] = {"checked": True, "eyes": eyes, "time": dt.datetime.now().isoformat(timespec="seconds")}
+                    write_picks(path, picks)
                 return self.send(200, b'{"ok": true}')
             except (IndexError, ValueError) as e:
                 return self.send(400, json.dumps({"error": str(e)}).encode())

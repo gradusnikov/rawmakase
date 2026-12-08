@@ -73,3 +73,42 @@ def test_the_page_server_keeps_valid_picks_only(work):
     for bad, tok in (([[1.5, 2]], token), ([[1, 2, 3]], token), ([[1, 2]], "guess")):
         with pytest.raises(urllib.error.HTTPError):
             post(bad, tok)
+
+
+def test_a_row_of_eyes_gets_boxes_holding_every_eye(work):
+    groups = eyepick.groups_of([(400, 600), (650, 600), (900, 600), (1150, 600)], 512)
+    assert all(max(p[0] for p in g) - min(p[0] for p in g) <= 512 - 96 for g in groups)
+    assert sum(len(g) for g in groups) == 4 and len(groups) == 2
+
+
+def test_extend_covers_eyes_the_old_grouping_left_out(work):
+    out = work / "regions" / "eyes-validation"
+    out.mkdir(parents=True)
+    picks = {"roll/a": {"checked": True, "eyes": [[400, 600], [650, 600], [900, 600], [1150, 600]]},
+             "roll/b": {"checked": True, "eyes": []}}
+    (out / eyepick.PICKS).write_text(json.dumps(picks))
+    old = {"regions": [{"frame": "roll/a", "x": 519, "y": 344, "size": 512, "stratum": "eye", "id": "roll/a-eye0",
+                        "eyes": [[400, 600], [650, 600], [900, 600], [1150, 600]]}], "size": 512}
+    (out / "regions.json").write_text(json.dumps(old))
+    assert sum(len(v) for v in eyepick.uncovered(old, picks).values()) == 2
+    doc = eyepick.extend(work)
+    assert doc["regions"][0] == old["regions"][0] and len(doc["added"]) == 2
+    assert not eyepick.uncovered(doc, picks)
+
+
+def test_simultaneous_saves_keep_both(work, tmp_path):
+    import threading
+    out = work / "regions" / "eyes-validation"
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / eyepick.PICKS
+
+    def save(frame):
+        with eyepick._PICKS_LOCK:
+            picks = json.loads(path.read_text()) if path.exists() else {}
+            time.sleep(0.05)
+            picks[frame] = {"checked": True, "eyes": []}
+            eyepick.write_picks(path, picks)
+    ts = [threading.Thread(target=save, args=(f,)) for f in ("roll/a", "roll/b")]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert set(json.loads(path.read_text())) == {"roll/a", "roll/b"}
