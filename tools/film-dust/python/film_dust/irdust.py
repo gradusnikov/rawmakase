@@ -279,14 +279,27 @@ def extract_crop(crop: np.ndarray, request: np.ndarray, thresholds: dict, isolat
     return out, outcome
 
 
+def review_generation(candidates: Path) -> str:
+    """The identity of a set of candidates as reviewed: their manifest's digest (which holds
+    each candidate's region and attenuation digest)."""
+    return hashlib.sha256((candidates / "manifest.json").read_bytes()).hexdigest()
+
+
 def build_library(candidates: Path, answers: dict, out: Path) -> dict:
     """A scanner-dust library in the exemplar format (`exemplars.load_library`) from the
     candidates a person accepted: each mask the measured attenuation (soft, as measured), its
     class from its shape (elongated: "Short hair", else "Dust"), all in the training partition.
+    `answers` must name the review generation they were made on ({"generation", "decisions"}),
+    which must be these candidates': a decision never carries over to re-extracted content.
     Rejected and unsure candidates are left out and counted. Written once."""
     from .exemplars import mask_digest
     if out.exists():
         raise SystemExit(f"{out} exists: libraries are written once")
+    if set(answers) - {"generation", "decisions", "note"} or "decisions" not in answers:
+        raise SystemExit("answers must be {\"generation\": ..., \"decisions\": {...}}")
+    if answers.get("generation") != review_generation(candidates):
+        raise SystemExit("these answers were made on another generation of candidates: review them again")
+    answers = answers["decisions"]
     manifest = json.loads((candidates / "manifest.json").read_text())
     arrays = np.load(candidates / "candidates.npz")
     out.mkdir(parents=True)

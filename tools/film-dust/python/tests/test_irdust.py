@@ -124,7 +124,8 @@ def _candidates(tmp_path):
                       "peak": float(att.max()), "level": "mid", "att_sha256": hashlib.sha256(att.tobytes()).hexdigest()})
     np.savez_compressed(d / "candidates.npz", **arrays)
     (d / "manifest.json").write_text(json.dumps({"candidates": cands}))
-    return d, {c["id"]: a for c, a in zip(cands, ("accept", "accept", "reject"))}
+    return d, {"generation": irdust.review_generation(d),
+               "decisions": {c["id"]: a for c, a in zip(cands, ("accept", "accept", "reject"))}}
 
 
 def test_the_library_holds_accepted_measured_dust_only(tmp_path):
@@ -156,3 +157,20 @@ def test_scanner_exemplars_render_as_measured_and_only_when_asked(tmp_path):
     a2, r2 = defects.render([blob], 100, defects.SCANNER_PX_PER_MM, on, film, lambda k: np.random.default_rng(k), scanner)
     assert r2[0]["shape"] == "scanner-exemplar" and r2[0]["opacity"] == 1.0
     assert abs(a2.max() - 0.5) < 0.05                           # its measured attenuation, not 0.4 x a shape
+
+
+
+def test_a_decision_never_carries_over_to_re_extracted_content(tmp_path):
+    import hashlib, json
+    d, answers = _candidates(tmp_path)
+    manifest = json.loads((d / "manifest.json").read_text())
+    arrays = dict(np.load(d / "candidates.npz"))
+    bigger = np.full((6, 6), 0.8, np.float32)                    # new content under an old id
+    arrays["Image 001_0_att"] = bigger
+    manifest["candidates"][0]["att_sha256"] = hashlib.sha256(bigger.tobytes()).hexdigest()
+    np.savez_compressed(d / "candidates.npz", **arrays)
+    (d / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(SystemExit):
+        irdust.build_library(d, answers, tmp_path / "lib")
+    with pytest.raises(SystemExit):
+        irdust.build_library(d, answers["decisions"], tmp_path / "lib2")   # bare decisions: refused
