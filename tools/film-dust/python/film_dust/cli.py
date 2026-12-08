@@ -82,7 +82,7 @@ def data_main(argv=None):
     s.add_argument("--port", type=int, default=8770)
     s = sub.add_parser("annotate", help="local annotation tool for the fixed regions (a page on 127.0.0.1)")
     s.add_argument("--work", type=Path, required=True)
-    s.add_argument("--partition", choices=("validation", "test", "eyes-validation", "eyes-test"), required=True)
+    s.add_argument("--partition", choices=("validation", "test", "test-locked", "eyes-validation", "eyes-test"), required=True)
     s.add_argument("--reviewer", required=True)
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--starter", type=int, default=24, help="size of the roll-balanced starter queue")
