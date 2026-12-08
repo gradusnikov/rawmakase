@@ -162,6 +162,7 @@ class Session:
         cx0, cy0, cx1, cy1 = context_box(r, (h, w))
         scale = overview_scale((h, w))
         return {"index": index, "id": r["id"], "frame": r["frame"], "group": r["group"], "kind": r["kind"],
+                "partition": self.partition,
                 "stratum": r["stratum"], "size": r["size"], "region": [r["x"], r["y"]],
                 "frame_size": [w, h], "context": [cx0, cy0, cx1, cy1], "overview_scale": scale,
                 "white": white_point(self.work, r["frame"], self.stamp(r["frame"])), "count": len(self.items),

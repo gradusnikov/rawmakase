@@ -69,9 +69,16 @@ def data_main(argv=None):
     s.add_argument("--extend", action="store_true",
                    help="add regions only for frames that have none yet (e.g. a newly added film kind); "
                         "existing regions, labels and reviews stay as they are")
+    s = sub.add_parser("eyes-pick", help="mark the eyes on whole frames, for the eye guard (a page on 127.0.0.1)")
+    s.add_argument("--work", type=Path, required=True)
+    s.add_argument("--partition", choices=("validation", "test"), default="validation")
+    s.add_argument("--port", type=int, default=8767)
+    s = sub.add_parser("eyes-regions", help="annotation regions around the picked eyes, to paint in `annotate`")
+    s.add_argument("--work", type=Path, required=True)
+    s.add_argument("--partition", choices=("validation", "test"), default="validation")
     s = sub.add_parser("annotate", help="local annotation tool for the fixed regions (a page on 127.0.0.1)")
     s.add_argument("--work", type=Path, required=True)
-    s.add_argument("--partition", choices=("validation", "test"), required=True)
+    s.add_argument("--partition", choices=("validation", "test", "eyes-validation", "eyes-test"), required=True)
     s.add_argument("--reviewer", required=True)
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--starter", type=int, default=24, help="size of the roll-balanced starter queue")
@@ -210,6 +217,13 @@ def data_main(argv=None):
         else:
             result = crops.make(split_doc, a.work / "canonical", a.work / "regions" / a.partition, a.partition, a.seed)
             print(f"{len(result['regions'])} regions")
+    elif a.command == "eyes-pick":
+        from . import eyepick
+        eyepick.serve(a.work, a.partition, a.port)
+    elif a.command == "eyes-regions":
+        from . import eyepick
+        doc = eyepick.regions(a.work, a.partition)
+        print(f"{len(doc['regions'])} eye regions")
     elif a.command == "annotate":
         from . import annotate
         annotate.serve(a.work, a.partition, a.reviewer, a.port, a.starter)

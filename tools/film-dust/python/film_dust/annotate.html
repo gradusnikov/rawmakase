@@ -177,6 +177,8 @@ async function go(i) {
   $("hRegion").innerHTML = `<b>${i + 1}/${m.count}</b> ${m.stratum}`;
   $("hFrame").textContent = m.frame;
   $("hGroup").textContent = `${m.group} · ${m.kind || ""}`;
+  // The eye set uses the same values with another meaning: 1 marks what a repair must never touch.
+  if (m.partition && m.partition.startsWith("eyes")) $("hGroup").innerHTML += ` · <b style="color:#ffb347">EYES: paint the eye's white, iris and catchlights as 1 (red); 2 where unsure</b>`;
   setStatus(m.status);
   renderTone(); renderOverview(); renderLabel(); fit(); renderQueue();
 }
