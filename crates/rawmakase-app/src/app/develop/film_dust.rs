@@ -441,42 +441,57 @@ fn prepare_inputs(
             Ok(_) | Err(_) => {}
         }
     }
+    // The decoded pixels are read a range at a time: a RAW's are kept as its
+    // recovered image's buffer and the pixels recovery changed, and borrowing
+    // them as one slice would make, and leave with the open photo, a second copy
+    // of the whole frame.
+    let n = image.pixels.len();
+    let parts = || {
+        (0..n)
+            .step_by(PART)
+            .map(|from| image.pixels.range(from..(from + PART).min(n)))
+    };
     if !image.metadata.is_rendered() {
         if input_channels == 3 {
-            let (rgb, values, _) = intensity::rgb_from_camera_rgb(&image.pixels, image.metadata.wb);
+            let (rgb, values, _) = intensity::rgb_from_camera_parts(parts, image.metadata.wb);
             return Ok(PreparedInputs {
                 model_input: rgb,
                 intensity: Some(values),
                 within_contract: false,
             });
         }
-        let (values, _) = intensity::from_camera_rgb(&image.pixels, image.metadata.wb);
+        let (values, _) = intensity::from_camera_parts(parts(), image.metadata.wb);
         return Ok(PreparedInputs {
             model_input: values,
             intensity: None,
             within_contract: false,
         });
     }
-    // Rendered non-SilverFast scans carry pseudo-scene values in `CameraImage::pixels`;
-    // invert back to linear file values before computing transmission samples.
-    let linear: Vec<[f32; 3]> = image
-        .pixels
-        .iter()
-        .map(|p| crate::develop::rendered::rendered_from_scene(*p))
-        .collect();
+    // Rendered non-SilverFast scans carry pseudo-scene values in `CameraImage::pixels`:
+    // each is turned back to the file's linear value and written to its planes as
+    // it is read, with no copy of the frame in between.
+    let linear = parts().flat_map(|part| {
+        part.iter()
+            .map(|p| crate::develop::rendered::rendered_from_scene(*p))
+            .collect::<Vec<_>>()
+    });
+    let (rgb, values) = intensity::planes_from_linear(linear, n, input_channels == 3);
     if input_channels == 3 {
         return Ok(PreparedInputs {
-            model_input: intensity::rgb_from_linear_rgb(&linear),
-            intensity: Some(intensity::from_linear_rgb(&linear)),
+            model_input: rgb,
+            intensity: Some(values),
             within_contract: false,
         });
     }
     Ok(PreparedInputs {
-        model_input: intensity::from_linear_rgb(&linear),
+        model_input: values,
         intensity: None,
         within_contract: false,
     })
 }
+
+/// Pixels read at a time from the decoded image while inputs are prepared.
+const PART: usize = 1 << 16;
 
 #[cfg(test)]
 mod tests {
@@ -596,6 +611,67 @@ mod tests {
         assert_eq!(value, prepare(None).1);
     }
 
+    /// A RAW's decoded pixels are kept beside its recovered image as the pixels
+    /// recovery changed. Preparing inputs reads them without making the whole
+    /// frame a second time, and reads the decoded values, not the recovered ones.
+    #[test]
+    fn a_raws_decoded_pixels_are_read_without_a_second_copy() {
+        use crate::camera_data::{Metadata, Pixels, Source};
+        let (w, h) = (300u32, 250u32);
+        let n = (w * h) as usize;
+        let decoded: Vec<[f32; 3]> = (0..n)
+            .map(|i| {
+                [
+                    0.2 + (i % 7) as f32 * 0.01,
+                    0.3,
+                    0.1 + (i % 5) as f32 * 0.02,
+                ]
+            })
+            .collect();
+        // "Recovery" changed two pixels; the decode keeps what they were.
+        let mut recovered = decoded.clone();
+        let changed = [5usize, 70_000];
+        let had: Vec<[f32; 3]> = changed.iter().map(|&i| decoded[i]).collect();
+        let mut differs = vec![0u64; n.div_ceil(64)];
+        for &i in &changed {
+            recovered[i] = [9.; 3];
+            differs[i / 64] |= 1 << (i % 64);
+        }
+        let (own, recovered) = Pixels::pair_masked(recovered, differs, had).unwrap();
+        let image = CameraImage {
+            recovered: Default::default(),
+            width: w,
+            height: h,
+            pixels: own,
+            metadata: Metadata {
+                width: w,
+                height: h,
+                source: Source::Raw,
+                wb: [2., 1., 1.5],
+                ..Default::default()
+            },
+            fast: false,
+            scale_factor: 1.,
+            scale_clipped: 0,
+            hdr: Default::default(),
+            infrared: Default::default(),
+        };
+        assert!(image.pixels.shares_buffer(&recovered), "kept as a patch");
+        for channels in [3, 1] {
+            let inputs = prepare_inputs(None, &image, channels, Cancel::NEVER).unwrap();
+            let expected = match channels {
+                3 => intensity::rgb_from_camera_rgb(&decoded, image.metadata.wb).0,
+                _ => intensity::from_camera_rgb(&decoded, image.metadata.wb).0,
+            };
+            assert_eq!(inputs.model_input, expected);
+            assert!(!inputs.within_contract);
+        }
+        assert!(
+            image.pixels.shares_buffer(&recovered),
+            "no whole-frame copy was made"
+        );
+    }
+
     #[test]
     fn only_the_pinned_release_runs_detection() {
         use rawmakase_dust::contract::{Contract, ModelFile, Preprocessing, Tensor, Tiling};
@@ -632,6 +708,7 @@ mod tests {
             dir: PathBuf::new(),
             contract: contract.clone(),
             digest: digest.into(),
+            weights: Vec::new().into(),
         };
         assert!(pinned(&opened(pack::MANIFEST_FILE.sha256)).is_ok());
         // The same manifest with one value changed at the same length.

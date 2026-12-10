@@ -94,25 +94,38 @@ fn camera_gain(means: &[f32]) -> f32 {
     if p995 > 1e-6 { CAMERA_LEVEL / p995 } else { 1. }
 }
 
+fn camera_mean(p: &[f32; 3], inv: [f32; 3]) -> f32 {
+    let r = (p[0] * inv[0]).max(0.);
+    let g = (p[1] * inv[1]).max(0.);
+    let b = (p[2] * inv[2]).max(0.);
+    let mean = (r + g + b) / 3.;
+    if mean.is_finite() { mean } else { 0. }
+}
+
 /// Intensity of a camera-digitized negative from linear camera RGB (`pixels`) and
 /// the camera's white balance multipliers (`wb`, divided out before averaging).
 /// Scales the whole frame by one gain so the 99.5th percentile lands at
 /// [`CAMERA_LEVEL`], clamped to `0..=1`, returning `(intensity, gain)`.
 pub fn from_camera_rgb(pixels: &[[f32; 3]], wb: [f32; 3]) -> (Vec<f32>, f32) {
+    from_camera_parts(std::iter::once(pixels), wb)
+}
+
+/// [`from_camera_rgb`] of a frame handed over in `parts`, its pixels in order:
+/// for a frame whose buffer isn't one slice, read a range at a time.
+pub fn from_camera_parts<P: AsRef<[[f32; 3]]>>(
+    parts: impl Iterator<Item = P>,
+    wb: [f32; 3],
+) -> (Vec<f32>, f32) {
     let inv = inv_wb(wb);
-    let raw: Vec<f32> = pixels
-        .iter()
-        .map(|p| {
-            let r = (p[0] * inv[0]).max(0.);
-            let g = (p[1] * inv[1]).max(0.);
-            let b = (p[2] * inv[2]).max(0.);
-            let mean = (r + g + b) / 3.;
-            if mean.is_finite() { mean } else { 0. }
-        })
-        .collect();
-    let gain = camera_gain(&raw);
-    let scaled = raw.into_iter().map(|v| (v * gain).clamp(0., 1.)).collect();
-    (scaled, gain)
+    let mut values = Vec::new();
+    for part in parts {
+        values.extend(part.as_ref().iter().map(|p| camera_mean(p, inv)));
+    }
+    let gain = camera_gain(&values);
+    for v in &mut values {
+        *v = (*v * gain).clamp(0., 1.);
+    }
+    (values, gain)
 }
 
 /// Planar 3-channel RGB (`[3, H, W]`) and 1-channel intensity (`[H, W]`) of a
@@ -121,76 +134,66 @@ pub fn from_camera_rgb(pixels: &[[f32; 3]], wb: [f32; 3]) -> (Vec<f32>, f32) {
 /// the same frame-wide gain so the channel mean's 99.5th percentile lands at
 /// [`CAMERA_LEVEL`], preserving relative log-chroma ratios.
 pub fn rgb_from_camera_rgb(pixels: &[[f32; 3]], wb: [f32; 3]) -> (Vec<f32>, Vec<f32>, f32) {
+    rgb_from_camera_parts(|| std::iter::once(pixels), wb)
+}
+
+/// [`rgb_from_camera_rgb`] of a frame handed over in parts, its pixels in order.
+/// `parts` is asked for them twice, once for the gain and once for the planes,
+/// and gives the same pixels each time.
+pub fn rgb_from_camera_parts<P: AsRef<[[f32; 3]]>, I: Iterator<Item = P>>(
+    parts: impl Fn() -> I,
+    wb: [f32; 3],
+) -> (Vec<f32>, Vec<f32>, f32) {
     let inv = inv_wb(wb);
-    let n = pixels.len();
-    let means: Vec<f32> = pixels
-        .iter()
-        .map(|p| {
-            let r = (p[0] * inv[0]).max(0.);
-            let g = (p[1] * inv[1]).max(0.);
-            let b = (p[2] * inv[2]).max(0.);
-            let mean = (r + g + b) / 3.;
-            if mean.is_finite() { mean } else { 0. }
-        })
-        .collect();
-    let gain = camera_gain(&means);
-    let intensity: Vec<f32> = means
-        .into_iter()
-        .map(|v| (v * gain).clamp(0., 1.))
-        .collect();
+    let (intensity, gain) = from_camera_parts(parts(), wb);
+    let n = intensity.len();
     let mut rgb = vec![0f32; n * 3];
     let (rp, gb) = rgb.split_at_mut(n);
     let (gp, bp) = gb.split_at_mut(n);
-    for (i, p) in pixels.iter().enumerate() {
-        let r = p[0] * inv[0] * gain;
-        let g = p[1] * inv[1] * gain;
-        let b = p[2] * inv[2] * gain;
-        rp[i] = if r.is_finite() { r.clamp(0., 1.) } else { 0. };
-        gp[i] = if g.is_finite() { g.clamp(0., 1.) } else { 0. };
-        bp[i] = if b.is_finite() { b.clamp(0., 1.) } else { 0. };
+    let scaled = |v: f32| if v.is_finite() { v.clamp(0., 1.) } else { 0. };
+    let mut i = 0;
+    for part in parts() {
+        for p in part.as_ref().iter().take(n - i) {
+            rp[i] = scaled(p[0] * inv[0] * gain);
+            gp[i] = scaled(p[1] * inv[1] * gain);
+            bp[i] = scaled(p[2] * inv[2] * gain);
+            i += 1;
+        }
     }
     (rgb, intensity, gain)
 }
 
 /// Intensity of generic linear RGB pixels (mean of channels, clamped to `0..=1`).
 pub fn from_linear_rgb(pixels: &[[f32; 3]]) -> Vec<f32> {
-    pixels
-        .iter()
-        .map(|p| {
-            let mean = (p[0] + p[1] + p[2]) / 3.;
-            if mean.is_finite() {
-                mean.clamp(0., 1.)
-            } else {
-                0.
-            }
-        })
-        .collect()
+    planes_from_linear(pixels.iter().copied(), pixels.len(), false).1
 }
 
 /// Planar 3-channel RGB (`[3, H, W]`) of generic linear RGB pixels, clamped to `0..=1`.
 pub fn rgb_from_linear_rgb(pixels: &[[f32; 3]]) -> Vec<f32> {
-    let n = pixels.len();
-    let mut rgb = vec![0f32; n * 3];
-    let (rp, gb) = rgb.split_at_mut(n);
-    let (gp, bp) = gb.split_at_mut(n);
-    for (i, p) in pixels.iter().enumerate() {
-        rp[i] = if p[0].is_finite() {
-            p[0].clamp(0., 1.)
-        } else {
-            0.
-        };
-        gp[i] = if p[1].is_finite() {
-            p[1].clamp(0., 1.)
-        } else {
-            0.
-        };
-        bp[i] = if p[2].is_finite() {
-            p[2].clamp(0., 1.)
-        } else {
-            0.
-        };
+    planes_from_linear(pixels.iter().copied(), pixels.len(), true).0
+}
+
+/// [`rgb_from_linear_rgb`] and [`from_linear_rgb`] of `n` pixels in one pass,
+/// with no copy of the frame between: each pixel's planes and intensity are
+/// written as it is read. The planar RGB is empty without `planes` (a 1-channel
+/// model takes the intensity alone).
+pub fn planes_from_linear(
+    pixels: impl Iterator<Item = [f32; 3]>,
+    n: usize,
+    planes: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut rgb = vec![0f32; if planes { n * 3 } else { 0 }];
+    let mut intensity = vec![0f32; n];
+    let clamped = |v: f32| if v.is_finite() { v.clamp(0., 1.) } else { 0. };
+    for (i, p) in pixels.take(n).enumerate() {
+        intensity[i] = clamped((p[0] + p[1] + p[2]) / 3.);
+        if planes {
+            rgb[i] = clamped(p[0]);
+            rgb[n + i] = clamped(p[1]);
+            rgb[2 * n + i] = clamped(p[2]);
+        }
     }
-    rgb
+    (rgb, intensity)
 }
 
 #[cfg(test)]
@@ -265,6 +268,31 @@ mod tests {
         assert!((rgb[0] - 1.0).abs() < 1e-6); // 0.3 * 4.25 clamped to 1.0
         assert!((rgb[1000] - CAMERA_LEVEL).abs() < 1e-5); // 0.2 * 4.25 = 0.85
         assert!((rgb[2000] - 0.425).abs() < 1e-5); // 0.1 * 4.25 = 0.425
+    }
+
+    /// A frame read a range at a time gives what the whole slice gives.
+    #[test]
+    fn parts_give_what_the_whole_frame_gives() {
+        let pixels: Vec<[f32; 3]> = (0..1000)
+            .map(|i| {
+                let v = (i % 37) as f32 / 40.;
+                [v, v * 0.8 + 0.01, 1.2 - v]
+            })
+            .collect();
+        let wb = [2., 1., 1.5];
+        let parts = || pixels.chunks(64);
+        assert_eq!(
+            rgb_from_camera_parts(parts, wb),
+            rgb_from_camera_rgb(&pixels, wb)
+        );
+        assert_eq!(from_camera_parts(parts(), wb), from_camera_rgb(&pixels, wb));
+        let (rgb, intensity) = planes_from_linear(pixels.iter().copied(), pixels.len(), true);
+        assert_eq!(rgb, rgb_from_linear_rgb(&pixels));
+        assert_eq!(intensity, from_linear_rgb(&pixels));
+        assert!(rgb.iter().all(|v| (0. ..=1.).contains(v)));
+        let (none, alone) = planes_from_linear(pixels.iter().copied(), pixels.len(), false);
+        assert!(none.is_empty());
+        assert_eq!(alone, intensity);
     }
 
     #[test]

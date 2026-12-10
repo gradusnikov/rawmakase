@@ -50,6 +50,11 @@ pub fn read_contract(path: &Path, cancel: Cancel<'_>) -> Result<Option<ScannerSa
     if u64::from(file_width) * u64::from(file_height) > 150_000_000 {
         return Ok(None);
     }
+    // A grayscale file whose white is zero is decoded as `65535 - value`: those
+    // are not the scanner's stored samples, so it isn't read as within contract.
+    if white_is_zero(path) != Some(false) {
+        return Ok(None);
+    }
     let channels = match decoder.color_type() {
         image::ColorType::Rgb16 => 3,
         image::ColorType::L16 => 1,
@@ -67,6 +72,9 @@ pub fn read_contract(path: &Path, cancel: Cancel<'_>) -> Result<Option<ScannerSa
         DynamicImage::ImageLuma16(buffer) => buffer.into_raw(),
         _ => return Ok(None),
     };
+    // The decode can't be interrupted: a cancel that arrived during it is
+    // answered here, not with samples for the caller to go on preparing.
+    cancel.check("Reading cancelled")?;
     Ok(Some(ScannerSamples {
         width,
         height,
@@ -74,6 +82,18 @@ pub fn read_contract(path: &Path, cancel: Cancel<'_>) -> Result<Option<ScannerSa
         samples,
         software: facts.software,
     }))
+}
+
+/// Whether the first directory of the TIFF at `path` says PhotometricInterpretation
+/// 0 (WhiteIsZero); `None` when it can't be read or doesn't say.
+fn white_is_zero(path: &Path) -> Option<bool> {
+    use rawmakase_model::tiff::Tiff;
+    const PHOTOMETRIC: u16 = 262;
+    let mut tiff = Tiff::open(std::fs::File::open(path).ok()?, 0)?;
+    let first = tiff.first;
+    let ifd = tiff.ifd(first)?;
+    let photometric = tiff.numbers(ifd.get(&PHOTOMETRIC)?)?;
+    Some(*photometric.first()? == 0.)
 }
 
 mod dng {
@@ -103,6 +123,10 @@ mod dng {
     const LINEAR_RAW: f32 = 34892.;
     const CFA: f32 = 32803.;
     const RESCALING: [u16; 8] = [50712, 50714, 50715, 50716, 50717, 50719, 50720, 50829];
+    /// OpcodeList1, 2 and 3: the photo's decoder applies them (a MapPolynomial or
+    /// a GainMap changes sample values at the same frame size), so a file that
+    /// has one doesn't decode to its stored samples.
+    const OPCODE_LISTS: [u16; 3] = [51008, 51009, 51022];
 
     pub(super) struct Raw {
         entries: BTreeMap<u16, Entry>,
@@ -232,7 +256,10 @@ mod dng {
                 .and_then(|e| tiff.numbers(e))
                 .and_then(|v| v.first().copied())
         };
-        if RESCALING.iter().any(|t| ifd.contains_key(t)) || ifd.contains_key(&TILE_WIDTH) {
+        if RESCALING.iter().any(|t| ifd.contains_key(t))
+            || OPCODE_LISTS.iter().any(|t| ifd.contains_key(t))
+            || ifd.contains_key(&TILE_WIDTH)
+        {
             return Ok(None);
         }
         let Some(width) = number(&mut tiff, WIDTH).map(|v| v as usize) else {
@@ -326,20 +353,23 @@ mod dng {
         cancel.check("Reading cancelled")?;
         let mut bytes = Vec::with_capacity(expected);
         let mut file = std::fs::File::open(path)?;
-        let mut since_check = 0usize;
+        // Read 16 MiB at a time, a look at `cancel` between: a scan is often one
+        // strip of several hundred megabytes.
+        const READ: usize = 1 << 24;
         for (&offset, &count) in offsets.iter().zip(&counts) {
-            if since_check >= (1 << 24) {
-                cancel.check("Reading cancelled")?;
-                since_check = 0;
-            }
             file.seek(SeekFrom::Start(offset))?;
-            let start = bytes.len();
-            let len = count as usize;
-            bytes.resize(start + len, 0);
-            file.read_exact(&mut bytes[start..])
-                .context("the raw image is cut off")?;
-            since_check += len;
+            let mut left = count as usize;
+            while left > 0 {
+                cancel.check("Reading cancelled")?;
+                let start = bytes.len();
+                let len = left.min(READ);
+                bytes.resize(start + len, 0);
+                file.read_exact(&mut bytes[start..])
+                    .context("the raw image is cut off")?;
+                left -= len;
+            }
         }
+        cancel.check("Reading cancelled")?;
         // DNG files open via `Raw::develop`, which keeps `CameraImage::pixels` in
         // stored sensor orientation and records any turn in `Metadata::flip`.
         // Keep the raw samples in that same unoriented grid so dust map indices
@@ -507,6 +537,16 @@ mod dng {
         /// A 4 × 4 one-channel LinearRaw DNG, its sample `i` holding `i`, in strips
         /// of `counts` bytes with `rows_per_strip` when given.
         fn linear_dng(rows_per_strip: Option<u32>, counts: &[u32]) -> tempfile::NamedTempFile {
+            linear_dng_with(rows_per_strip, counts, Vec::new())
+        }
+
+        /// [`linear_dng`] with `extra` entries in its directory, each
+        /// `(tag, type, count, value bytes)`.
+        fn linear_dng_with(
+            rows_per_strip: Option<u32>,
+            counts: &[u32],
+            extra: Vec<(u16, u16, u32, Vec<u8>)>,
+        ) -> tempfile::NamedTempFile {
             // (tag, type, count, inline value or the bytes kept after the directory)
             let mut entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
                 (254, 4, 1, 0u32.to_le_bytes().to_vec()),
@@ -523,6 +563,7 @@ mod dng {
             if let Some(rows) = rows_per_strip {
                 entries.push((278, 4, 1, rows.to_le_bytes().to_vec()));
             }
+            entries.extend(extra);
             entries.sort_by_key(|e| e.0);
             let directory = 2 + 12 * entries.len() + 4;
             // The samples follow the directory, then the values too long to be inline.
@@ -593,6 +634,64 @@ mod dng {
             assert_eq!(read(Some(2), &[32]), None);
             assert_eq!(read(None, &[16, 16]), None);
             assert_eq!(read(Some(0), &[32]), None);
+        }
+
+        /// What SilverFast writes to say a file is a linear negative scan.
+        fn silverfast_tags() -> Vec<(u16, u16, u32, Vec<u8>)> {
+            let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:Silverfast="LSI/" Silverfast:HDRScan="Yes" Silverfast:Gamma="1" Silverfast:GammaMakernotes="1" Silverfast:Negative="Yes"/></rdf:RDF></x:xmpmeta>"#;
+            let software = b"SilverFast 9.2.9\0".to_vec();
+            vec![
+                (305, 2, software.len() as u32, software),
+                (700, 1, xmp.len() as u32, xmp.as_bytes().to_vec()),
+            ]
+        }
+
+        /// A DNG whose IFD0 is the LinearRaw image itself is one a TIFF reader
+        /// can't open as an image: its SilverFast tags are still read, and its
+        /// samples are the scanner's.
+        #[test]
+        fn a_silverfast_dng_with_its_raw_image_first_is_within_contract() {
+            let file = linear_dng_with(None, &[32], silverfast_tags());
+            let scan = super::super::read_contract(file.path(), Cancel::NEVER)
+                .unwrap()
+                .expect("a SilverFast linear negative");
+            assert_eq!((scan.width, scan.height, scan.channels), (4, 4, 1));
+            assert_eq!(scan.samples, (0..16).collect::<Vec<u16>>());
+            assert!(scan.software.starts_with("SilverFast"));
+            // Without SilverFast's tags it is nobody's contract.
+            let plain = linear_dng(None, &[32]);
+            assert!(
+                super::super::read_contract(plain.path(), Cancel::NEVER)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        /// The photo's decoder applies a DNG's opcode lists, which can change
+        /// every sample at the same size: such a file's stored samples are not
+        /// the decoded photo's.
+        #[test]
+        fn a_dng_with_an_opcode_list_is_not_read_as_stored() {
+            for list in OPCODE_LISTS {
+                let mut tags = silverfast_tags();
+                // An opcode list of no opcodes: its count alone, big-endian.
+                tags.push((list, 7, 4, vec![0, 0, 0, 0]));
+                let file = linear_dng_with(None, &[32], tags);
+                assert!(
+                    super::super::read_contract(file.path(), Cancel::NEVER)
+                        .unwrap()
+                        .is_none(),
+                    "OpcodeList tag {list}"
+                );
+            }
+        }
+
+        /// A cancel raised before the read is answered with an error, not samples.
+        #[test]
+        fn a_cancelled_read_returns_no_samples() {
+            let file = linear_dng_with(None, &[32], silverfast_tags());
+            let flag = std::sync::atomic::AtomicBool::new(true);
+            assert!(super::super::read_contract(file.path(), Cancel::new(&flag)).is_err());
         }
 
         /// IFD0's SubIFDs are A and B, and A's is C: the RAW reader visits IFD0,
@@ -670,6 +769,56 @@ mod tests {
             std::fs::write(file.path(), bytes).unwrap();
         }
         file
+    }
+
+    /// A 16-bit grayscale TIFF SilverFast declares a linear negative, 3 × 2, its
+    /// PhotometricInterpretation set to `photometric` after it is written.
+    fn grey_scan(photometric: u16) -> tempfile::NamedTempFile {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+        let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:Silverfast="LSI/" Silverfast:HDRScan="Yes" Silverfast:Gamma="1" Silverfast:GammaMakernotes="1" Silverfast:Negative="Yes"/></rdf:RDF></x:xmpmeta>"#;
+        let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+        let mut tiff = TiffEncoder::new(std::fs::File::create(file.path()).unwrap()).unwrap();
+        let mut image = tiff.new_image::<colortype::Gray16>(3, 2).unwrap();
+        let encoder = image.encoder();
+        encoder
+            .write_tag(Tag::Software, "SilverFast 9.2.9")
+            .unwrap();
+        encoder
+            .write_tag(Tag::Unknown(700), xmp.as_bytes())
+            .unwrap();
+        image
+            .write_data(&[1000u16, 2000, 3000, 4000, 5000, 6000])
+            .unwrap();
+        drop(tiff);
+        let mut bytes = std::fs::read(file.path()).unwrap();
+        let ifd0 = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(bytes[ifd0..ifd0 + 2].try_into().unwrap()) as usize;
+        let entry = (0..count)
+            .map(|i| ifd0 + 2 + 12 * i)
+            .find(|at| u16::from_le_bytes(bytes[*at..*at + 2].try_into().unwrap()) == 262)
+            .expect("the PhotometricInterpretation entry");
+        bytes[entry + 8..entry + 10].copy_from_slice(&photometric.to_le_bytes());
+        std::fs::write(file.path(), bytes).unwrap();
+        file
+    }
+
+    /// A grayscale file whose white is zero decodes inverted: its decoded values
+    /// are not the stored samples, so it is left to the decoded-pixel fallback.
+    #[test]
+    fn an_inverted_grayscale_scan_is_not_within_contract() {
+        let black_is_zero = grey_scan(1);
+        let read = read_contract(black_is_zero.path(), Cancel::NEVER)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.channels, 1);
+        assert_eq!(read.samples, [1000, 2000, 3000, 4000, 5000, 6000]);
+        let white_is_zero = grey_scan(0);
+        assert!(
+            read_contract(white_is_zero.path(), Cancel::NEVER)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A DNG's photo decodes from its raw image. When that is a mosaic, IFD0's

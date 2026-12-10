@@ -73,7 +73,12 @@ fn tags(path: &Path) -> Option<(String, Vec<u8>)> {
         return None;
     }
     let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let mut tiff = tiff::decoder::Decoder::new(file).ok()?;
+    // `tiff` opens the first page as an image and refuses one it can't decode: a
+    // DNG whose IFD0 is the LinearRaw image itself, a photometric interpretation
+    // it has no name for. Its two tags are then read from the entry table.
+    let Ok(mut tiff) = tiff::decoder::Decoder::new(file) else {
+        return tags_from_entries(path);
+    };
     let mut page = tiff.image_ifd();
     if page.find_entry(Tag::IccProfile).is_some() {
         return None;
@@ -95,6 +100,28 @@ fn tags(path: &Path) -> Option<(String, Vec<u8>)> {
     let software = page.get_tag_ascii_string(Tag::Software).ok()?;
     let xmp = page.get_tag_u8_vec(Tag::Unknown(700)).ok()?;
     Some((software, xmp))
+}
+
+/// [`tags`] read from the first directory's entry table of a classic TIFF, without
+/// opening its image: the same two tags, of the same types, within the same
+/// limits. The caller has refused a page with an ICC profile tag already.
+fn tags_from_entries(path: &Path) -> Option<(String, Vec<u8>)> {
+    use rawmakase_model::tiff::{Tiff, kind};
+    const SOFTWARE: u16 = 305;
+    const XMP: u16 = 700;
+    let mut tiff = Tiff::open(std::fs::File::open(path).ok()?, 0)?;
+    let first = tiff.first;
+    let ifd = tiff.ifd(first)?;
+    let software = ifd
+        .get(&SOFTWARE)
+        .filter(|e| e.kind == kind::ASCII && u64::from(e.count) <= SOFTWARE_LIMIT)?;
+    let xmp = ifd.get(&XMP).filter(|e| {
+        matches!(e.kind, kind::BYTE | kind::UNDEFINED) && u64::from(e.count) <= XMP_LIMIT
+    })?;
+    let software = tiff.raw(software)?;
+    let software = String::from_utf8(software).ok()?;
+    let xmp = tiff.raw(xmp)?;
+    Some((software.trim_end_matches('\0').to_string(), xmp))
 }
 
 /// Whether the first page's entry table of the TIFF at `path` lists `tag`, whatever

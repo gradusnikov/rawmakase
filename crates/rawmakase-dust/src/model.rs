@@ -37,9 +37,11 @@ impl DustModel {
             .max(1);
         let path = pack.model_path();
         let session = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime::build_session(
+            // The bytes [`Pack::open`] verified, not the file opened again.
+            runtime::build_session_from_memory(
                 &environment,
                 &path,
+                &pack.weights,
                 threads,
                 GraphOptimizationLevel::All,
                 provider,

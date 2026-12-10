@@ -147,6 +147,10 @@ pub struct Pack {
     pub contract: Contract,
     /// Lowercase hexadecimal SHA-256 of the manifest's bytes.
     pub digest: String,
+    /// The model file's bytes, the ones whose size and SHA-256 were checked: the
+    /// session is built from these, not from the file read a second time, so
+    /// what the runtime loads is what the manifest pins.
+    pub weights: std::sync::Arc<[u8]>,
 }
 
 impl Pack {
@@ -175,9 +179,27 @@ impl Pack {
                 contract.model.size_bytes
             )));
         }
-        let actual = file_sha256_hex(&model).map_err(|e| {
-            InferenceError::ModelInvalid(format!("cannot read {}: {e}", model.display()))
-        })?;
+        // One byte more than expected at most: a file that grew since its size
+        // was read is refused below, not read whole.
+        let mut weights = Vec::new();
+        {
+            use std::io::Read;
+            std::fs::File::open(&model)
+                .and_then(|file| {
+                    file.take(contract.model.size_bytes.saturating_add(1))
+                        .read_to_end(&mut weights)
+                })
+                .map_err(|e| {
+                    InferenceError::ModelInvalid(format!("cannot read {}: {e}", model.display()))
+                })?;
+        }
+        if weights.len() as u64 != contract.model.size_bytes {
+            return Err(InferenceError::ModelInvalid(format!(
+                "{} changed size while it was read",
+                model.display()
+            )));
+        }
+        let actual = sha256_hex(&weights);
         if actual != contract.model.sha256 {
             return Err(InferenceError::ModelInvalid(format!(
                 "{} has SHA-256 {actual}, not the {} its manifest pins",
@@ -189,6 +211,7 @@ impl Pack {
             dir: dir.to_path_buf(),
             digest: sha256_hex(&bytes),
             contract,
+            weights: weights.into(),
         })
     }
 

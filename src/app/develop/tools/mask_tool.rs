@@ -1630,6 +1630,16 @@ impl Editor {
                 // Healed already: a copy at the photo's size would heal again.
                 reduced.infrared = Default::default();
             }
+            // A healed image (another image than the photo) is made of recovered
+            // pixels and says so, and its reduced copy is as recovered: the
+            // render below must not rebuild a RAW's highlights on pixels that
+            // have them already. The photo itself, handed over when nothing was
+            // healed, is recovered by the render as before.
+            let recovered_already = !Arc::ptr_eq(&base, &im) && base.recovered.get().is_some();
+            if recovered_already {
+                reduced.pixels.share();
+                let _ = reduced.recovered.set(Arc::new(reduced.clone()));
+            }
             *kept = Some(BoxSource {
                 photo: Arc::downgrade(&im),
                 ai: ai_weak(),

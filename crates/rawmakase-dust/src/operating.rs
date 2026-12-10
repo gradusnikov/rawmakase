@@ -64,8 +64,14 @@ pub fn extract_candidates(
             "a frame of {width} × {height} exceeds 32-bit pixel indices"
         )));
     }
+    // Asked before the scan and along it: a cancelled call says so, whatever the
+    // frame holds, and not that it has too many candidates.
+    cancelled(cancel)?;
     let mut at: Vec<usize> = Vec::new();
     for (i, c) in confidence.iter().enumerate() {
+        if i % (1 << 22) == 0 {
+            cancelled(cancel)?;
+        }
         if *c >= floor {
             if at.len() == limit {
                 return Err(InferenceError::Failed(format!(
@@ -319,13 +325,19 @@ fn sparse_contrast(
     }
     let answers: Vec<Vec<(usize, f64)>> = by_block
         .par_iter()
-        .enumerate()
-        .filter(|(_, ks)| !ks.is_empty())
-        .map(|(b, ks)| {
+        .filter(|ks| !ks.is_empty())
+        .map(|ks| {
             cancelled(cancel)?;
-            let (by, bx) = (b / blocks_across, b % blocks_across);
-            let rows = by * BLOCK..((by + 1) * BLOCK).min(h);
-            let cols = bx * BLOCK..((bx + 1) * BLOCK).min(w);
+            // The grain is filtered over the rectangle the block's candidates
+            // span, not the whole block: each value depends on its own
+            // neighbourhood alone, so a block with one candidate filters one
+            // pixel's worth and gets the same value.
+            let (mut rows, mut cols) = (h..0, w..0);
+            for &k in ks {
+                let (y, x) = (at[k] / w, at[k] % w);
+                rows = rows.start.min(y)..rows.end.max(y + 1);
+                cols = cols.start.min(x)..cols.end.max(x + 1);
+            }
             let grain = grain_patch(frame, rows, cols, &smooth_kernel, &window_kernel);
             let mut window = Vec::with_capacity(BACKGROUND * BACKGROUND);
             let mut answers = Vec::with_capacity(ks.len());
@@ -417,6 +429,64 @@ mod tests {
             panic!("three candidates passed a limit of two");
         };
         assert!(why.contains("more than 2 pixels"), "{why}");
+    }
+
+    /// A cancelled call says so even when the frame holds more candidates than
+    /// the limit, which a call that isn't cancelled reports instead.
+    #[test]
+    fn a_cancelled_call_over_the_limit_is_cancelled() {
+        let (w, h) = (64, 48);
+        let intensity = vec![0.5f32; w * h];
+        let conf = vec![0.9f32; w * h];
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let extract =
+            |cancel| extract_candidates(&conf, &intensity, w, h, CANDIDATE_FLOOR, 2, cancel);
+        assert!(matches!(
+            extract(Cancel::new(&flag)),
+            Err(InferenceError::Cancelled)
+        ));
+        assert!(matches!(
+            extract(Cancel::NEVER),
+            Err(InferenceError::Failed(_))
+        ));
+    }
+
+    /// Candidates scattered over blocks, alone and in groups, at the frame's
+    /// edges and across block borders, get the full-frame filter's values.
+    #[test]
+    fn sparse_blocks_match_the_full_contrast() {
+        let (w, h) = (300, 270);
+        let intensity: Vec<f32> = (0..w * h)
+            .map(|i| 0.5 + 0.2 * ((i % w) as f32 * 0.31).sin() * ((i / w) as f32 * 0.17).cos())
+            .collect();
+        let mut conf = vec![0f32; w * h];
+        for (x, y) in [
+            (0, 0),
+            (299, 269),
+            (127, 127),
+            (128, 128),
+            (5, 200),
+            (250, 3),
+            (129, 5),
+            (131, 90),
+        ] {
+            conf[y * w + x] = 0.9;
+        }
+        let full = contrast(&intensity, w, h).unwrap();
+        let cands = extract_candidates(
+            &conf,
+            &intensity,
+            w,
+            h,
+            CANDIDATE_FLOOR,
+            usize::MAX,
+            Cancel::NEVER,
+        )
+        .unwrap();
+        assert_eq!(cands.len(), 8);
+        for c in cands {
+            assert_eq!(c.contrast, full[c.index as usize] as f32, "at {}", c.index);
+        }
     }
 
     #[test]
