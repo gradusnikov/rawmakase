@@ -84,16 +84,16 @@ pub fn read_contract(path: &Path, cancel: Cancel<'_>) -> Result<Option<ScannerSa
     }))
 }
 
-/// Whether the first directory of the TIFF at `path` says PhotometricInterpretation
-/// 0 (WhiteIsZero); `None` when it can't be read or doesn't say.
+/// Whether the first page of the TIFF at `path` says PhotometricInterpretation 0
+/// (WhiteIsZero); `None` when it can't be read or doesn't say. Read with the
+/// decoder the samples are then read with, so a BigTIFF answers as a classic
+/// TIFF does.
 fn white_is_zero(path: &Path) -> Option<bool> {
-    use rawmakase_model::tiff::Tiff;
-    const PHOTOMETRIC: u16 = 262;
-    let mut tiff = Tiff::open(std::fs::File::open(path).ok()?, 0)?;
-    let first = tiff.first;
-    let ifd = tiff.ifd(first)?;
-    let photometric = tiff.numbers(ifd.get(&PHOTOMETRIC)?)?;
-    Some(*photometric.first()? == 0.)
+    use tiff::tags::Tag;
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut tiff = tiff::decoder::Decoder::new(file).ok()?;
+    let photometric = tiff.get_tag_u32(Tag::PhotometricInterpretation).ok()?;
+    Some(photometric == 0)
 }
 
 mod dng {
@@ -383,6 +383,7 @@ mod dng {
                 false => u16::from_be_bytes(*b),
             })
             .collect();
+        cancel.check("Reading cancelled")?;
         Ok(Some(ScannerSamples {
             width: width as u32,
             height: height as u32,
@@ -769,6 +770,63 @@ mod tests {
             std::fs::write(file.path(), bytes).unwrap();
         }
         file
+    }
+
+    /// A 16-bit TIFF or BigTIFF SilverFast declares a linear negative, 3 × 2
+    /// grayscale or 1 × 2 RGB, six samples either way.
+    fn declared_scan<C>(file: &tempfile::NamedTempFile, big: bool)
+    where
+        C: tiff::encoder::colortype::ColorType<Inner = u16>,
+        [u16]: tiff::encoder::TiffValue,
+    {
+        use tiff::encoder::TiffEncoder;
+        use tiff::tags::Tag;
+        let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:Silverfast="LSI/" Silverfast:HDRScan="Yes" Silverfast:Gamma="1" Silverfast:GammaMakernotes="1" Silverfast:Negative="Yes"/></rdf:RDF></x:xmpmeta>"#;
+        let samples = [1000u16, 2000, 3000, 4000, 5000, 6000];
+        let width = 6 / C::SAMPLE_FORMAT.len() as u32 / 2;
+        let out = std::fs::File::create(file.path()).unwrap();
+        macro_rules! write {
+            ($tiff:expr) => {{
+                let mut tiff = $tiff;
+                let mut image = tiff.new_image::<C>(width, 2).unwrap();
+                let encoder = image.encoder();
+                encoder
+                    .write_tag(Tag::Software, "SilverFast 9.2.9")
+                    .unwrap();
+                encoder
+                    .write_tag(Tag::Unknown(700), xmp.as_bytes())
+                    .unwrap();
+                image.write_data(&samples).unwrap();
+            }};
+        }
+        if big {
+            write!(TiffEncoder::new_big(out).unwrap());
+        } else {
+            write!(TiffEncoder::new(out).unwrap());
+        }
+    }
+
+    /// A BigTIFF is read as a classic TIFF is, grayscale and RGB.
+    #[test]
+    fn a_bigtiff_scan_is_within_contract() {
+        use tiff::encoder::colortype::{Gray16, RGB16};
+        for big in [false, true] {
+            let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+            declared_scan::<Gray16>(&file, big);
+            let grey = read_contract(file.path(), Cancel::NEVER)
+                .unwrap()
+                .unwrap_or_else(|| panic!("grayscale, BigTIFF {big}"));
+            assert_eq!((grey.width, grey.height, grey.channels), (3, 2, 1));
+            assert_eq!(grey.samples, [1000, 2000, 3000, 4000, 5000, 6000]);
+
+            let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+            declared_scan::<RGB16>(&file, big);
+            let rgb = read_contract(file.path(), Cancel::NEVER)
+                .unwrap()
+                .unwrap_or_else(|| panic!("RGB, BigTIFF {big}"));
+            assert_eq!((rgb.width, rgb.height, rgb.channels), (1, 2, 3));
+            assert_eq!(rgb.samples, [1000, 2000, 3000, 4000, 5000, 6000]);
+        }
     }
 
     /// A 16-bit grayscale TIFF SilverFast declares a linear negative, 3 × 2, its
