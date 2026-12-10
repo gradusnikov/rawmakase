@@ -3975,6 +3975,7 @@ dependencies = [
  "rawmakase-ctl",
  "rawmakase-decode",
  "rawmakase-denoise",
+ "rawmakase-dust",
  "rawmakase-editing",
  "rawmakase-engine",
  "rawmakase-example",
@@ -4056,6 +4057,7 @@ dependencies = [
  "rawmakase-cli",
  "rawmakase-decode",
  "rawmakase-denoise",
+ "rawmakase-dust",
  "rawmakase-editing",
  "rawmakase-engine",
  "rawmakase-example",
@@ -4225,6 +4227,21 @@ dependencies = [
  "rawmakase-inference",
  "rawmakase-model",
  "rawmakase-pack",
+ "tempfile",
+]
+
+[[package]]
+name = "rawmakase-dust"
+version = "0.1.0"
+dependencies = [
+ "ort",
+ "rawmakase-cancel",
+ "rawmakase-inference",
+ "rawmakase-pack",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 
