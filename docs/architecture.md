@@ -38,6 +38,7 @@ flowchart TD
     inference[rawmakase-inference]
     selection[rawmakase-selection]
     dust[rawmakase-dust]
+    faces[rawmakase-faces]
     install[rawmakase-install]
     denoise[rawmakase-denoise]
     aimasks[rawmakase-ai-masks]
@@ -52,7 +53,7 @@ flowchart TD
     app --> appcore & cli & ctl
     app -->|render, render-batch| core
     appcore --> export & decode & catalog & engine & interop & model & editing
-    appcore --> denoise & dust & fs & exthost & hdrmerge & pano & cli
+    appcore --> denoise & dust & faces & fs & exthost & hdrmerge & pack & pano & cli
     cli --> core & export & decode & denoise & engine & fs & inference & install & interop & model & pack & protocol & s3
     s3 --> cancel
     core --> export & editing
@@ -75,6 +76,7 @@ flowchart TD
     remote --> selection
     selection --> inference
     dust --> inference
+    faces --> inference & pack
     inference --> cancel & pack
     install --> model & pack
     aimasks --> sdk & remote & install & protocol
@@ -102,7 +104,7 @@ the app, runs them, and `scripts/deps-crates.txt` keeps them out.)
 | `rawmakase-tiff` | The bounded TIFF reader DNGs and RAW containers use; no RAW knowledge | Everything |
 | `rawmakase-fs` | What moving a user's file needs of the file system, policy-free: exclusive renames, file ids, exact listings, name comparison, containment, volume facts and a copy's steps, one file per system, with the unsafe system calls the model used to hold. The catalog's file operations and the app's Trash use it | Every other workspace crate; the value, file-format, rendering, decoding and export crates never reach it |
 | `rawmakase-core` | The library other apps link ([guide](embedding.md), [plan](embedding-plan.md)): a `Context` built from values, which makes the libraries and caches, the operations on a photo (open, decode, edit, render, on the GPU with a `gpu-*` feature, and export with the `export` feature, running AI Denoise with `ai-denoise` through a service the context makes and the app owns), and one `Error` whose `ErrorKind` comes from the crates' typed causes | Every crate under it (none depends on it), the app crate (whose command line is written over it, and whose desktop never uses it), the GUI, the extension host, the selection models |
-| `rawmakase-app` | The headless desktop core and window-free desktop services: `AppCore` (`&mut` state, `LibraryCore`, `Document`/`EditSession`, Develop edit entry points, worker/task orchestration, event dispatch, undo/command core, work/shutdown table, two-tier `tick(HostState) -> TickSchedule`, extensions host runtime, and CPU/GPU-lease preview workers) plus window-free OS and catalog services (`platform`, `session`, `catalog_environment`, `catalog_session`, `merge_hdr`, `merge_pano`, `diagnostics`, `updates`, and `build_info::VERSION` propagated from the root desktop package). Designed to be driven directly by any desktop frontend (`egui` on Linux/Windows/macOS or a future native macOS frontend) without FFI/IPC boilerplate inside the crate | `egui`, `eframe`, `winit`, `rfd`, `emath`, `ecolor`, GUI `fastframe-*` crates (`fastframe-update` stays allowed), `wayland-*`, `objc2-app-kit`, bundled extension binaries, selection models, remote worker, and C imaging libraries |
+| `rawmakase-app` | The headless desktop core and window-free desktop services: `AppCore` (`&mut` state, `LibraryCore`, `Document`/`EditSession`, Develop edit entry points, worker/task orchestration, event dispatch, undo/command core, work/shutdown table, two-tier `tick(HostState) -> TickSchedule`, extensions host runtime, finding people's scan and grouping, and CPU/GPU-lease preview workers) plus window-free OS and catalog services (`platform`, `session`, `catalog_environment`, `catalog_session`, `merge_hdr`, `merge_pano`, `diagnostics`, `updates`, and `build_info::VERSION` propagated from the root desktop package). Designed to be driven directly by any desktop frontend (`egui` on Linux/Windows/macOS or a future native macOS frontend) without FFI/IPC boilerplate inside the crate | `egui`, `eframe`, `winit`, `rfd`, `emath`, `ecolor`, GUI `fastframe-*` crates (`fastframe-update` stays allowed), `wayland-*`, `objc2-app-kit`, bundled extension binaries, selection models, remote worker, and C imaging libraries |
 | `rawmakase-cli` | The standalone headless CLI binary (`rawmakase-cli`) and shared headless CLI library (`environment`, `preferences`, `render_command`, `commands`, `thumbnail`): `render`, `render-batch`, `import-profiles`, `import-lens-profiles`, `lensfun`, `inspect`, `install-model` and `thumbnail` on photo files without opening a catalog or window. Re-exported by the desktop crate, which adds `--catalog` and legacy sidecar callbacks. Server mode is the binary's alone: `captured_job` (a request captured once into an immutable job and its digests, and the job's execution), `memory` (per-job reservations under a hard limit), `safe_path` (local inputs under allow-listed roots, symlinks refused) and `server` (`serve` over HTTP, `worker` over stdin, admission and drain); S3 profiles and policy are its, the protocol `rawmakase-s3`'s | The desktop app crates (`rawmakase`, `rawmakase-app`), the GUI/windowing stack (`eframe`, `egui`, `winit`, `rfd`, GUI `fastframe-*`), `rawmakase-catalog` (SQLite), `rawmakase-editing`, extensions, selection models, merge tools and C imaging libraries (keeps `wgpu` linked through the engine) |
 | `rawmakase-s3` | A policy-free S3 client over `rusty-s3` and `ureq`: a profile's endpoint, bucket and credentials; single `PUT` and multipart uploads as separate state machines (composite part checksums, the `<Error>` a 200 can carry, abort on failure or cancel), `If-None-Match: *` no-clobber refused where a profile lacks it, a lost response resolved by `HEAD`, and `If-Match` source reads | Everything but `rawmakase-cancel` |
 | `rawmakase-cancel` | `Cancel`, the borrowed request to stop long-running work, which its owner's flag sets: every crate that does such work takes one, and owners keep their flags. Work that stops returns its `Cancelled`, so a caller tells a cancelled job from a failed one by type | Everything |
@@ -114,6 +116,7 @@ the app, runs them, and `scripts/deps-crates.txt` keeps them out.)
 | `rawmakase-inference` | The lazily loaded ONNX Runtime, opened from the first of the paths its caller lists that loads and recorded, so a second one is refused with the reason (finding them is each program's: the app's `environment`, the AI masks extension and the remote worker, over its `runtime_candidates` and `dirs_beside`, which read nothing), the provider choice and the session helpers every model shares, `InferenceError`, and AI Denoise's model (its files named as `rawmakase-pack`'s `PinnedFile`): its contract, tiler and gain fit, packed mosaic in, denoised camera RGB out; on Apple platforms its Neural Engine form, run through Core ML by the converted-model loader (`core_ml`) that Sky's GPU form shares | Every workspace crate but `rawmakase-cancel` and `rawmakase-pack` |
 | `rawmakase-selection` | The selection models (Subject, Background and Sky): their pinned contracts, the image and coverage mappings, automatic selection, edge refinement and their sessions, run through inference's runtime, and on Apple platforms Sky's network converted for Core ML, run through inference's converted-model loader: pixels in, coverage out. Each network's input and answer are values too (`networks`), which the sessions feed and read through, so an app that runs a network its own way hands its answer back and gets the same coverage. The AI masks extension's program runs them; the app never links them | Everything but inference and the pack record |
 | `rawmakase-dust` | AI Film Dust Removal: the pinned `gradusnikov/film-dust` `v0.2.0` (`r8-rgb-syn`, 3-channel RGB + monochrome) model pack, linear scanner/camera RGB and intensity preprocessing, tiled ONNX session through `rawmakase-inference`, and SciPy-exact blocked contrast filter emitting sparse candidates. Saved dust maps render in `rawmakase-engine` without this crate or ONNX Runtime | Everything but `rawmakase-inference`, `rawmakase-pack` and `rawmakase-cancel` |
+| `rawmakase-faces` | Finding people in photos ([People](people.md)): the face models' pinned contracts (YuNet to find faces and their landmarks, SFace to tell them apart) and their pack (its files and folder), the detector's input and its answer read back as faces, alignment to the embedder's template, embeddings as unit vectors, the two sessions run through inference's runtime, and grouping faces into people (incremental density clustering and suggestions for named people, pure and deterministic): pixels in, faces out; faces in, groups and suggestions out. Where faces are stored, when photos are scanned and installing its pack are its callers' | Everything but inference, the pack record and the cancellation token |
 | `rawmakase-denoise` | AI Denoise's service, shared by the app and the command line (re-exported as `rawmakase::ai_denoise`): the queue, the worker and its ONNX session, job keys, the finished-result lookup, `AiBase` for export, and which files its model pack holds and where (`pack`); installing it is the app's. Its callers pass the cache, the model's folder, the runtime libraries to try and the cancel in | The app, the catalog, export, the installer, an HTTP client, the selection models and the GUI; it reaches wgpu only through the renderer, whose `AiSource` it hands on |
 | `rawmakase-install` | What RAWmakase downloads on request, checked and put in a folder its caller names. `models`: installing a model pack, a folder and its files (`rawmakase-pack`'s records), downloaded resumably or copied from a folder, each checked against its size and SHA-256, the receipt that makes a pack installed (whose format and reading are `rawmakase-pack`'s), and the lock across instances; which packs exist, and their folders, are its callers'. `lensfun`: installing, updating and removing Lensfun's lens database, over HTTPS alone (Lensfun publishes no digest), within the archive's limits, published as a version folder and an atomic manifest, under a lock that gives up after five minutes | Everything but the model and `rawmakase-pack` |
 | `rawmakase-remote` | The optional worker binary that runs the same selection models on another computer, and the AI masks extension's client for it, over a bounded TCP protocol | Everything but the selection models and inference |
@@ -264,10 +267,11 @@ The layering above the workspace domain crates is:
    - **Headless `AppCore` state, workers, and shared core orchestration**
      (`app/core.rs`, wrapped by `Editor { core: AppCore, ... }` in the `egui`
      frontend):
-     - `LibraryCore` (`app/library/core.rs` and its 18 headless library modules,
+     - `LibraryCore` (`app/library/core.rs` and its 19 headless library modules,
        including `sync.rs`, selection, filtering, facets, smart collections,
        stacks, import stacks, quick collections, availability, sidecar writer,
-       preview/editable-preview builders, map tiles, and per-consumer demand
+       preview/editable-preview builders, map tiles, finding people (`people`:
+       the scan, grouping and the undo log's `PeopleCommand`), and per-consumer demand
        slots `PreviewSlot` / `ScreenSlot` with zero `egui::Context`);
      - `Document` / `EditSession` (`app/develop/document.rs`), Develop edit
        entry points (`app/develop/editing_core.rs`), gesture leases
@@ -519,15 +523,18 @@ textures are described in [`develop::gpu`](../crates/rawmakase-engine/src/develo
 module docs.
 
 There is no separate draft pipeline. Fit renders the current pipeline from the
-smallest pyramid level at or above the physical viewport size on every change. While
-an edit is slower to present than 40 ms, a reduced render from the pyramid is
-published first as a draft stage: at 100% the region at half resolution or less, and
-for the whole photo at an edge halved until it has at most a megapixel. The
-single-slot mailbox keeps only the latest pending job. An edit of the same document
-and view (`Editor::schedule_edit`, `Task::supersede`) lets the running render finish,
-and its frame shows with the settings it was asked for, so a GPU slower than the
-slider still shows frames during a drag; any other render, and the next view or
-photo, cancels the running ones, and a result older than the one shown is dropped.
+smallest pyramid level at or above the physical viewport size on every change. Once
+two warm full renders take at least 80 ms without an intervening render under 40 ms
+(`develop::draft::Drafts` hysteresis, with cold upload/pan renders never forcing
+drafts on), a reduced render from the pyramid is published first as a draft stage: at 100% the region at half resolution or less, and for the whole photo at an
+edge halved until it has at most a megapixel. The single-slot mailbox keeps only the
+latest pending job. An edit of the same document and view (`Editor::schedule_edit`,
+`Task::supersede`) lets the running render finish, and its frame shows with the
+settings it was asked for, so a GPU slower than the slider still shows frames during
+a drag; any other render, and the next view or photo, cancels the running ones, and
+a result older than the one shown is dropped. While a continuous editing gesture
+(`EditSession::current_gesture`) is active, the 640 px library thumbnail readback and
+SQLite preview store are deferred until the gesture settles.
 
 `develop::PreviewRenderer` owns the optional GPU processor and fallback state.
 The desktop renderer creates it on its worker thread. The engine compiles a GPU
@@ -538,15 +545,20 @@ from wgpu's variables at startup), so a library build without a backend renders
 on the CPU and reads no GPU variable. `develop::gpu::Processor` supports both a
 shared UI device (`Processor::with_device`, which guards submissions and 2 ms
 poll slices with the global `SURFACE` lock for `egui-wgpu` resize safety) and a
-dedicated compute device (`Processor::new`, which bypasses `SURFACE` locking
-and poll slicing). Presented viewport, minimap, and HDR GPU targets are
-returned as ref-counted `gpu::TextureLease` handles (with `gpu::WeakTextureId`
-slot identities) so the pool reclaims a slot only once no frontend holds a
-lease. `app::worker::renderer` emits UI-agnostic `PreviewSurface` frames
-(`CpuRgb8`, `GpuLease`, `ReadbackRgba8`) and `app::develop::hdr_preview`
-produces UI-agnostic `CpuHdrFrame` buffers; `app::shell::presentation` is the
-thin `egui-wgpu` adapter that registers leased textures, uploads CPU HDR
-frames, and garbage-collects expired leases at the start of each frame.
+dedicated compute device (`Processor::new` and `Processor::with_dedicated_device`,
+which bypass `SURFACE` locking and poll slicing). On macOS Metal, the desktop opens
+a second compute `wgpu::Device` on `egui-wgpu`'s adapter (`request_compute_device`)
+and `app::shell::presentation` imports presented `MTLTexture`s zero-copy into the
+UI device, deferring `TextureLease` release via `queue.on_submitted_work_done` so
+the worker pool never overwrites a texture still sampled by the UI. Presented
+viewport, minimap, and HDR GPU targets are returned as ref-counted `gpu::TextureLease`
+handles (with `gpu::WeakTextureId` slot identities) so the pool reclaims a slot only
+once no frontend holds a lease. `app::worker::renderer` emits UI-agnostic
+`PreviewSurface` frames (`CpuRgb8`, `GpuLease`, `ReadbackRgba8`) and
+`app::develop::hdr_preview` produces UI-agnostic `CpuHdrFrame` buffers;
+`app::shell::presentation` is the thin `egui-wgpu` adapter that registers leased
+textures, uploads CPU HDR frames, and garbage-collects expired leases at the start
+of each frame.
 Headless UI tests and the `RenderBackend::Cpu` entry point remain CPU-only. Domain color processing
 and RAW development keep the CPU pipeline as the authoritative reference: the GPU
 preview port covers recipes resolved with a camera profile, and everything else

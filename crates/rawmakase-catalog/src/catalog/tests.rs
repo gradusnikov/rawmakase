@@ -1596,7 +1596,7 @@ fn lightroom_15_controls_at_rest_are_not_reported() -> Result<()> {
     assert!(r.hdr.is_active());
     assert_eq!(r.hdr.limit, 5.);
     assert!(crate::model::hdr::check_recipe(&r).is_ok());
-    let text = "s = { Exposure2012 = 0.5, Highlights2012 = -20, HDREditMode = 1, HDRMaxValue = 5 }";
+    let text = "s = { Exposure2012 = 0.5, Clarity2012 = 60, HDREditMode = 1, HDRMaxValue = 5 }";
     let (r, _) = convert_develop(text, &crate::camera_data::Metadata::default(), &[], None)?;
     assert!(r.hdr.is_active());
     let error = crate::model::hdr::check_recipe(&r).unwrap_err().to_string();
@@ -1812,5 +1812,44 @@ fn a_removed_folder_forgets_where_it_was_located() -> Result<()> {
     let added = cat.import_folder(&photos.join("trip"), &Default::default(), &[])?;
     assert!(added.conflicts.is_empty(), "{:?}", added.conflicts);
     assert_eq!(added.added, 1);
+    Ok(())
+}
+
+/// A Lightroom import brings no faces: not the regions in the XMP Lightroom keeps for a
+/// photo, which a scan would otherwise take for names.
+#[test]
+fn a_lightroom_import_brings_no_faces() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    let source = d.path().join("faces.lrcat");
+    fixture(&source)?;
+    {
+        let db = Connection::open(&source)?;
+        db.execute_batch(
+            "CREATE TABLE Adobe_AdditionalMetadata(id_local INTEGER, image INTEGER, xmp TEXT);",
+        )?;
+        db.execute(
+            "INSERT INTO Adobe_AdditionalMetadata VALUES(1, 40, ?)",
+            params![r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:mwg-rs="http://www.metadataworkinggroup.com/schemas/regions/"
+ xmlns:stArea="http://ns.adobe.com/xmp/sType/Area#" xmlns:dc="http://purl.org/dc/elements/1.1/">
+ <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Picnic</rdf:li></rdf:Alt></dc:title>
+ <mwg-rs:Regions rdf:parseType="Resource"><mwg-rs:RegionList><rdf:Bag>
+ <rdf:li rdf:parseType="Resource"><mwg-rs:Area stArea:x="0.5" stArea:y="0.35" stArea:w="0.2" stArea:h="0.3" stArea:unit="normalized"/><mwg-rs:Name>Ann</mwg-rs:Name><mwg-rs:Type>Face</mwg-rs:Type></rdf:li>
+ </rdf:Bag></mwg-rs:RegionList></mwg-rs:Regions>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#],
+        )?;
+    }
+    let destination = d.path().join("faces.rawmakase");
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &destination)?;
+    let cat = Catalog::open(&destination)?;
+    let faces: i64 = cat
+        .db_for_tests()
+        .query_row("SELECT count(*) FROM faces", [], |r| r.get(0))?;
+    assert_eq!(faces, 0);
+    // The packet was read: its title came, so the region was left out, not missed.
+    assert_eq!(
+        cat.descriptive(PhotoId(40))?.title,
+        Some(Value::Set(LangAlt::new("Picnic")))
+    );
     Ok(())
 }

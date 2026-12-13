@@ -233,6 +233,7 @@ impl<
     /// C: the active photo as the select, beside the next photo selected
     /// with it, or else the next one shown.
     pub(crate) fn open_compare(&mut self) {
+        self.close_people_view();
         let Some(select) = self
             .selection
             .active
@@ -723,7 +724,7 @@ impl<
             // An error come in since the last frame counts too, and one
             // still on its way would come in after the rebuild.
             pane.regions.poll();
-            let failing = pane.regions.error.is_some() || pane.regions.pending;
+            let failing = pane.regions.error.is_some() || pane.regions.pending();
             if pane.regions.photo == Some(id) && failing {
                 pane.regions.release();
             }
@@ -888,7 +889,7 @@ impl<
                 );
                 match &pane.regions.error {
                     Some(e) => Some(format!("Zoom unavailable: {e}")),
-                    None if pane.regions.pending || at.is_none() => Some("Loading…".to_owned()),
+                    None if pane.regions.pending() || at.is_none() => Some("Loading…".to_owned()),
                     None => None,
                 }
             }

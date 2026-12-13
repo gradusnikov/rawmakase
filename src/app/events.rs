@@ -257,6 +257,30 @@ impl Editor {
                         self.core.messages.say(level, said);
                     }
                 }
+                Event::FaceModelInstalled(result) => {
+                    self.core.faces_model.finished(&result);
+                    match result {
+                        Ok(()) => {
+                            // Turned off while they downloaded, nothing starts.
+                            let on = self.core.library.as_mut().is_some_and(|l| l.finds_people());
+                            if let Some(library) = self.core.library.as_mut().filter(|_| on) {
+                                library.resume_finding_people();
+                                self.core
+                                    .messages
+                                    .done("Face models installed: finding people starts")
+                            } else {
+                                self.core.messages.done("Face models installed")
+                            }
+                        }
+                        Err(crate::model_install::InstallError::Cancelled) => {
+                            self.core.messages.note("Face model download cancelled")
+                        }
+                        Err(e) => self
+                            .core
+                            .messages
+                            .fail(format!("Face models not installed: {e}")),
+                    }
+                }
                 Event::ModelRemoved(result) => {
                     self.core.ai_denoise_model.removed();
                     match result {
@@ -546,7 +570,19 @@ impl Editor {
                                 Some(small) => {
                                     self.refresh_library_thumbnail(ctx, small, request.ai);
                                 }
-                                None => self.ask_library_thumbnail(),
+                                None => {
+                                    self.ask_library_thumbnail();
+                                    if self.preview.deferred_library_thumbnail {
+                                        if self.preview.thumbnail_requested == Some(id) {
+                                            if self.shows_library_edit() {
+                                                self.handoff_deferred_library_thumbnail();
+                                            }
+                                            self.preview.deferred_library_thumbnail = false;
+                                        } else {
+                                            self.flush_deferred_library_thumbnail();
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -603,6 +639,11 @@ impl Editor {
                     }
                     self.preview.task.finish(id);
                     self.preview.stand_in = None;
+                    if self.preview.deferred_library_thumbnail
+                        && self.preview.thumbnail_requested == Some(id)
+                    {
+                        self.handoff_deferred_library_thumbnail();
+                    }
                 }
                 Event::Failed {
                     id,
@@ -668,9 +709,9 @@ impl Editor {
         follow: Option<crate::app::catalog::Follow>,
     ) {
         self.core.activity.finish_dialog();
-        // Folder locations may have changed with it.
         self.save_computer_name();
-        self.preferences.locations = None;
+        // Folder locations may have changed with it.
+        self.preferences_catalog_changed();
         match result {
             Ok(mut l)
                 if crate::app::catalog::keeps_open_photo(
@@ -962,6 +1003,7 @@ impl Editor {
             host.sync_textures(ctx);
         }
         self.preview.library_thumbnail = Some(self.core.document.edit.recipe().clone());
+        self.preview.deferred_library_thumbnail = false;
     }
     /// After a finished whole-photo render with the Crop tool open, asks the
     /// Library to render the edit as the photo's thumbnail when it changed
@@ -987,6 +1029,7 @@ impl Editor {
         };
         library.render_edited(id, self.core.document.edit.recipe());
         self.preview.library_thumbnail = Some(self.core.document.edit.recipe().clone());
+        self.preview.deferred_library_thumbnail = false;
     }
 }
 

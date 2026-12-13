@@ -241,11 +241,41 @@ impl Editor {
         follow_text_scale(&cc.egui_ctx);
         library::remember_drives_in(crate::environment::data_dir().join("drives.json"));
         let render_backend = match &cc.wgpu_render_state {
-            Some(state) => worker::RenderBackend::GpuShared(Box::new(worker::SharedGpuDevice {
-                device: state.device.clone(),
-                queue: state.queue.clone(),
-                adapter: state.adapter.get_info(),
-            })),
+            Some(state) => {
+                // On macOS Metal, open a second `wgpu::Device` + `MTLCommandQueue` on the
+                // same `MTLDevice` so the Develop preview worker does not contend on
+                // `egui-wgpu`'s device locks (`snatchable_lock` / `command_indices`) or
+                // queue behind 120 Hz full-window UI presents, while still sharing presented
+                // `MTLTexture`s zero-copy (`Presentation`).
+                #[cfg(target_os = "macos")]
+                let dedicated = (state.adapter.get_info().backend == wgpu::Backend::Metal)
+                    .then(|| {
+                        crate::develop::gpu::request_compute_device(
+                            &state.adapter,
+                            "RAWmakase preview compute",
+                        )
+                        .ok()
+                    })
+                    .flatten();
+                #[cfg(not(target_os = "macos"))]
+                let dedicated: Option<(wgpu::Device, wgpu::Queue)> = None;
+                match dedicated {
+                    Some((device, queue)) => {
+                        worker::RenderBackend::GpuShared(Box::new(worker::SharedGpuDevice {
+                            device,
+                            queue,
+                            adapter: state.adapter.get_info(),
+                            shared_with_surface: false,
+                        }))
+                    }
+                    None => worker::RenderBackend::GpuShared(Box::new(worker::SharedGpuDevice {
+                        device: state.device.clone(),
+                        queue: state.queue.clone(),
+                        adapter: state.adapter.get_info(),
+                        shared_with_surface: true,
+                    })),
+                }
+            }
             None => worker::RenderBackend::GpuDedicated {
                 present_leases: false,
             },
@@ -313,6 +343,8 @@ impl Editor {
             crate::app::develop::model_installer::Installer::new(models.path().to_path_buf());
         editor.core.film_dust_model =
             crate::app::develop::film_dust::Installer::new(models.path().join("film-dust"));
+        editor.core.faces_model =
+            crate::app::develop::model_installer::Installer::faces(models.path().join("faces"));
         editor.test_models = Some(models);
         editor
     }
@@ -418,8 +450,8 @@ impl Editor {
         decode_cache.set_folder(session.decoded_cache_folder.as_deref());
         let ai_cache = libraries.ai_denoise.clone();
         ai_cache.set_folder(session.decoded_cache_folder.as_deref());
-        let ai_denoise =
-            crate::ai_denoise::Service::new(ai_cache, crate::environment::onnx_runtime());
+        let onnx_runtime = crate::environment::onnx_runtime();
+        let ai_denoise = crate::ai_denoise::Service::new(ai_cache, onnx_runtime.clone());
         ai_denoise.set_neural_engine(session.ai_denoise_neural_engine);
         let ai_loupe = crate::app::develop::ai_denoise::cached_loader(tx.clone(), wake.clone());
         let (stored_tx, stored_wake) = (std::sync::Mutex::new(tx.clone()), wake.clone());
@@ -437,6 +469,10 @@ impl Editor {
             wake.clone(),
             decode_cache.clone(),
             libraries.clone(),
+        );
+        let decoupled_device = matches!(
+            &backend,
+            worker::RenderBackend::GpuShared(shared) if !shared.shared_with_surface
         );
         let renderer = worker::renderer_with_backend(tx.clone(), wake.clone(), backend);
         let reference_loader =
@@ -477,6 +513,10 @@ impl Editor {
             ai_denoise_model: crate::app::develop::model_installer::Installer::new(
                 crate::environment::ai_denoise_model(),
             ),
+            faces_model: crate::app::develop::model_installer::Installer::faces(
+                crate::app::library::people::models_dir(),
+            ),
+            onnx_runtime,
             ai_loupe,
             lensfun: crate::app::develop::lensfun::Lensfun::suggesting(
                 !session.no_lensfun_suggestions,
@@ -558,7 +598,10 @@ impl Editor {
                 crate::app::presets::thumbnail_textures::ThumbnailTextures::new(
                     crate::app::presets::thumbnails::Kind::Look,
                 ),
-            presentation: crate::app::shell::presentation::Presentation::new(render_state),
+            presentation: crate::app::shell::presentation::Presentation::new(
+                render_state,
+                decoupled_device,
+            ),
             headroom: Default::default(),
             #[cfg(target_os = "linux")]
             tablet: None,
@@ -781,6 +824,7 @@ impl eframe::App for Editor {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let host = crate::app::shell::workspace::host_state_from_ctx(ctx, false);
         let schedule = self.tick(host);
+        self.presentation.flush_retired();
         crate::app::shell::workspace::apply_tick_schedule(ctx, schedule);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -807,7 +851,7 @@ impl eframe::App for Editor {
             crate::app::shell::display::HdrDisplay::of(frame, &mut self.headroom);
         self.presentation
             .set_render_state(frame.wgpu_render_state());
-        self.presentation.gc_leases();
+        self.presentation.flush_retired();
         self.view.hdr_shown = false;
         self.draw(ui);
         // Prune GPU/egui texture caches against the core workers' retained buffers.

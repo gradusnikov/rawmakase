@@ -1299,13 +1299,13 @@ mod tests {
     }
 
     /// A mask renders in the master (docs/hdr.md#masks): over the whole frame, its
-    /// Exposure, Shadows, Clarity, Dehaze and Texture render the master the global slider
-    /// renders, above
-    /// white too, and half a frame's mask changes only its half; its Contrast and Color
-    /// leave light above white alone, its Whites lifts light above white too, and
-    /// Sharpness and Noise leave tone alone; negative Saturation renders too. Blacks,
-    /// Hue, Highlights and Saturation above +50 refuse the master by name, and the GPU
-    /// leaves a masked master to the CPU.
+    /// Exposure, Shadows, Highlights, Clarity, Dehaze and Texture render the master the
+    /// global slider renders (Shadows and Highlights through Camera Raw's mask curve),
+    /// above white too, and half a frame's mask changes only its half; its Contrast and
+    /// Color leave light above white alone, its Whites lifts light above white too, and
+    /// Sharpness and Noise leave tone alone; negative Saturation renders too. Blacks, Hue
+    /// and Saturation above +50 refuse the master by name, and the GPU leaves a masked
+    /// master to the CPU.
     #[test]
     fn a_mask_renders_in_the_master_with_the_global_sliders_it_shares() -> Result<()> {
         use crate::develop::pipeline::pixel_params::supported_hdr;
@@ -1359,10 +1359,24 @@ mod tests {
             (
                 LocalAdjust {
                     shadows: 0.5,
+                    highlights: -0.5,
+                    ..Default::default()
+                },
+                // Shadows and Highlights through Camera Raw's mask curve.
+                Recipe {
+                    shadows: crate::develop::masks::local::mask_tone(0.5),
+                    highlights: crate::develop::masks::local::mask_tone(-0.5),
+                    ..base.clone()
+                },
+            ),
+            (
+                // Positive Highlights, HDR's saturating lift, at the curve's value too.
+                LocalAdjust {
+                    highlights: 0.5,
                     ..Default::default()
                 },
                 Recipe {
-                    shadows: 0.5,
+                    highlights: crate::develop::masks::local::mask_tone(0.5),
                     ..base.clone()
                 },
             ),
@@ -1531,13 +1545,6 @@ mod tests {
                 "Saturation",
                 LocalAdjust {
                     saturation: 0.6,
-                    ..Default::default()
-                },
-            ),
-            (
-                "Highlights",
-                LocalAdjust {
-                    highlights: -0.3,
                     ..Default::default()
                 },
             ),
@@ -1790,10 +1797,11 @@ mod tests {
     }
 
     /// Shadows renders the master as in SDR: positive Shadows lifts the dark end and
-    /// leaves light above white nearly alone, as Camera Raw's does. Highlights, whose
-    /// HDR rendering above white is not the SDR rule's, still refuses it.
+    /// leaves light above white nearly alone, as Camera Raw's does. Negative Highlights
+    /// renders the SDR rule's pull: it brings light above white down and leaves the
+    /// shadows.
     #[test]
-    fn shadows_render_the_hdr_master_and_highlights_do_not() -> anyhow::Result<()> {
+    fn shadows_and_highlights_render_the_hdr_master() -> anyhow::Result<()> {
         let im = grays(&[0.01, 0.05, 4., 8.]);
         let mut r = hdr_recipe(&im);
         let plain = render_hdr(&im, &r.checked()?, None, 0, Cancel::NEVER)?;
@@ -1806,12 +1814,12 @@ mod tests {
                 "{i}"
             );
         }
+        // Negative Highlights pulls the light above white and leaves the shadows.
         r.shadows = 0.;
         r.highlights = -0.5;
-        let error = render_hdr(&im, &r.checked()?, None, 0, Cancel::NEVER)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Highlights"), "{error}");
+        let pulled = render_hdr(&im, &r.checked()?, None, 0, Cancel::NEVER)?;
+        assert!(centre(&pulled, 3) < centre(&plain, 3) * 0.95);
+        assert!((centre(&pulled, 0) / centre(&plain, 0)).log2().abs() < 0.1);
         Ok(())
     }
 
@@ -1861,12 +1869,12 @@ mod tests {
             set(&mut edited);
             assert!(supported_hdr(&edited, &im.metadata), "GPU case {i}");
         }
-        r.highlights = -0.4;
+        r.effects.clarity = 0.6;
         assert!(
             !supported_hdr(&r, &im.metadata),
             "a master that doesn't render"
         );
-        r.highlights = 0.;
+        r.effects.clarity = 0.;
         // A look's Clarity is in the resolved recipe's own, and counted once: +10 with
         // the user's +35 is +45, which renders on the GPU too.
         let mut look = r.clone();

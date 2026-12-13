@@ -150,7 +150,7 @@ pub(in crate::app) fn adjustment_section(
     title: &str,
     contents: impl FnOnce(&mut egui::Ui, &mut StepName),
 ) -> bool {
-    section_header(ui, title, HeaderButton::Reset, None, true, step, contents)
+    section_header(ui, title, HeaderButton::Reset, None, true, step, contents).clicked()
 }
 /// As [`adjustment_section`], starting collapsed until the user expands it (stored in
 /// [`expanded_sections_id`]).
@@ -160,7 +160,7 @@ pub(in crate::app) fn collapsed_adjustment_section(
     title: &str,
     contents: impl FnOnce(&mut egui::Ui, &mut StepName),
 ) -> bool {
-    section_header(ui, title, HeaderButton::Reset, None, false, step, contents)
+    section_header(ui, title, HeaderButton::Reset, None, false, step, contents).clicked()
 }
 /// Seeds egui's section open/collapsed/solo widget cache from session state.
 pub(in crate::app) fn seed_sections(
@@ -260,6 +260,17 @@ pub(in crate::app) fn section_with(
     button: HeaderButton,
     contents: impl FnOnce(&mut egui::Ui),
 ) -> bool {
+    let response = section_with_button(ui, title, button, contents);
+    button != HeaderButton::None && response.clicked()
+}
+/// As [`section_with`], returning the header button's response so callers can
+/// attach a popup menu or a custom tooltip to it.
+pub(in crate::app) fn section_with_button(
+    ui: &mut egui::Ui,
+    title: &str,
+    button: HeaderButton,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
     debug_assert!(button != HeaderButton::Reset, "Reset names a step");
     // Without Reset the header names no step.
     let mut unnamed = StepName::default();
@@ -285,6 +296,7 @@ pub(in crate::app) fn switched_section(
         step,
         contents,
     )
+    .clicked()
 }
 /// The side of the window a panel is in. Solo Mode is per side, as in Lightroom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,7 +493,7 @@ fn section_header(
     default_open: bool,
     step: &mut StepName,
     contents: impl FnOnce(&mut egui::Ui, &mut StepName),
-) -> bool {
+) -> egui::Response {
     let palette = theme::palette(ui.ctx());
     let resettable = button != HeaderButton::None;
     let id = ui.make_persistent_id(("adjustment-section-v3", title));
@@ -541,8 +553,12 @@ fn section_header(
         )
     });
     let end = chevron_rect.map_or(rect.right(), |c| c.left());
-    let reset_rect =
-        Rect::from_center_size(Pos2::new(end - 14., rect.center().y), Vec2::splat(24.));
+    let reset_rect = if sidebar {
+        // Centred on the sidebar's right column of chevrons and counts.
+        Rect::from_center_size(Pos2::new(end - 15.5, rect.center().y), Vec2::splat(22.))
+    } else {
+        Rect::from_center_size(Pos2::new(end - 14., rect.center().y), Vec2::splat(24.))
+    };
     let right = if resettable { reset_rect.left() } else { end };
     let switch_rect =
         Rect::from_center_size(Pos2::new(right - 18., rect.center().y), Vec2::new(26., 20.));
@@ -569,10 +585,12 @@ fn section_header(
         },
     );
     let reset = match button {
-        HeaderButton::Reset => {
-            named(reset, &format!("Reset {title}")).on_hover_text(format!("Reset {title}"))
-        }
-        HeaderButton::Add(what) => reset.on_hover_text(what),
+        HeaderButton::Reset => named(reset, &format!("Reset {title}"))
+            .on_hover_text(format!("Reset {title}"))
+            .on_hover_cursor(egui::CursorIcon::PointingHand),
+        HeaderButton::Add(what) => named(reset, what)
+            .on_hover_text(what)
+            .on_hover_cursor(egui::CursorIcon::PointingHand),
         HeaderButton::None => reset,
     };
     let enabled = switch.as_deref().is_none_or(|s| *s == PanelState::On);
@@ -612,8 +630,15 @@ fn section_header(
         } else {
             Icon::ChevronRight
         };
-        // Ending where the sidebar's counts do, or at the header's right end.
-        let x = chevron_rect.map_or(right - 15.5, |c| c.center().x);
+        // Ending where the sidebar's counts do, or just left of its header button.
+        let x = chevron_rect.map_or(
+            if resettable {
+                right - 10.
+            } else {
+                right - 15.5
+            },
+            |c| c.center().x,
+        );
         let tint = palette.tone(if hovered { Tone::SOFT } else { Tone::DISABLED });
         icons::paint_at(
             ui.painter(),
@@ -624,11 +649,14 @@ fn section_header(
         );
     }
     if resettable {
-        let color = palette.tone(if reset.hovered() {
-            Tone::STRONG
-        } else {
-            Tone::SECONDARY
-        });
+        let popup_open =
+            egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&reset));
+        let lit = reset.hovered() || popup_open;
+        if lit && matches!(button, HeaderButton::Add(_)) {
+            ui.painter()
+                .rect_filled(reset_rect, radius::CONTROL, palette.tone(Tone::RAISED));
+        }
+        let color = palette.tone(if lit { Tone::STRONG } else { Tone::SECONDARY });
         let icon = if matches!(button, HeaderButton::Add(_)) {
             Icon::Add
         } else {
@@ -700,7 +728,7 @@ fn section_header(
                 .show(ui, |ui| contents(ui, step));
         });
     }
-    resettable && reset.clicked()
+    reset
 }
 /// An on/off switch drawn as the panels' is, in a 26 × 20 px slot: what
 /// [`paint_switch`] draws, clickable on its own. Named `label` for screen
@@ -950,12 +978,13 @@ fn curve_overlay(ui: &egui::Ui, rect: Rect, text: &str) {
 /// The parametric curve: dragging up or down in the graph changes the region
 /// under the pointer, and the three handles below move the region splits.
 /// `targeted` is the region a Targeted Adjustment Tool drag is moving, which
-/// shows as a hovered one does.
+/// shows as a hovered one does; `marks` are the photo's marks on the curve.
 pub(in crate::app) fn parametric_curve_ui(
     ui: &mut egui::Ui,
     effects: &mut crate::model::effects::Effects,
     histogram: &[[u32; 256]; 3],
     targeted: Option<usize>,
+    marks: PhotoMarks,
 ) {
     let palette = theme::palette(ui.ctx());
     let size = ui.available_width();
@@ -965,7 +994,11 @@ pub(in crate::app) fn parametric_curve_ui(
     let hover = response.hover_pos().filter(|p| rect.contains(*p));
     let hovered_region =
         hover.map(|p| effects.parametric_region((p.x - rect.left()) / rect.width()));
-    if let Some(i) = hovered_region.or(targeted) {
+    let photo_region = marks
+        .dot
+        .map(|x| effects.parametric_region(x.clamp(0., 1.)));
+    let active_region = hovered_region.or(targeted).or(photo_region);
+    if let Some(i) = active_region {
         let bounds = [
             0.,
             effects.splits[0],
@@ -995,8 +1028,9 @@ pub(in crate::app) fn parametric_curve_ui(
     {
         effects.parametric[i] = 0.;
     }
-    let pts: Vec<_> = crate::develop::parametric::samples(effects, 128)
-        .into_iter()
+    let samples = crate::develop::parametric::samples(effects, 128);
+    let pts: Vec<_> = samples
+        .iter()
         .enumerate()
         .map(|(i, y)| {
             Pos2::new(
@@ -1005,14 +1039,21 @@ pub(in crate::app) fn parametric_curve_ui(
             )
         })
         .collect();
+    let line_color = palette.tone(Tone::BRIGHT);
     ui.painter()
         .with_clip_rect(rect.expand(1.))
-        .add(egui::Shape::line(
-            pts,
-            Stroke::new(1.75, palette.tone(Tone::BRIGHT)),
-        ));
+        .add(egui::Shape::line(pts, Stroke::new(1.75, line_color)));
+    draw_photo_marks(ui.painter(), rect, marks, line_color, |x| {
+        let f = x * 128.;
+        let idx = (f as usize).min(127);
+        let y = samples[idx] + (samples[idx + 1] - samples[idx]) * (f - idx as f32);
+        Pos2::new(
+            rect.left() + x * rect.width(),
+            rect.bottom() - y * rect.height(),
+        )
+    });
     let name = hovered_region.map(|i| ["Shadows", "Darks", "Lights", "Highlights"][i]);
-    if let Some(i) = hovered_region.or(targeted) {
+    if let Some(i) = active_region {
         let region = ["Shadows", "Darks", "Lights", "Highlights"][i];
         curve_overlay(
             ui,
@@ -1075,13 +1116,17 @@ pub(in crate::app) fn parametric_curve_ui(
 /// it: with Shift it moves only up and down, with Alt at a tenth of the
 /// pointer's pace, as in Lightroom. Right-click or double-click removes a
 /// point; right-click elsewhere opens the menu `menu` describes, and its choice
-/// is returned.
+/// is returned. `marks` are the photo's marks on the curve; `targeted_point` is
+/// the index of a point the Targeted Adjustment Tool is dragging, lit as one
+/// under the pointer is.
 pub(in crate::app) fn tone_curve_ui(
     ui: &mut egui::Ui,
     curve: &mut crate::color::curve::ToneCurve,
     histogram: &[[u32; 256]; 3],
     channel: usize,
     menu: CurveMenu,
+    marks: PhotoMarks,
+    targeted_point: Option<usize>,
 ) -> Option<CurveMenuChoice> {
     let palette = theme::palette(ui.ctx());
     let id = ui.make_persistent_id("tone-curve-editor");
@@ -1253,11 +1298,15 @@ pub(in crate::app) fn tone_curve_ui(
     ui.painter()
         .with_clip_rect(rect.expand(1.))
         .add(egui::Shape::line(pts, Stroke::new(1.75, color)));
-    // Hollow handles, filled once selected, haloed while under the pointer.
+    // Hollow handles, filled once selected, haloed while under the pointer or
+    // dragged by the Targeted Adjustment Tool.
+    let targeted_point = targeted_point.filter(|i| *i < curve.points.len());
     for (i, p) in curve.points.iter().enumerate() {
         let p = screen(*p);
-        let selected = state.selected == Some(i);
-        let hovered = hit == Some(i) || state.dragging.is_some_and(|d| d.point == i);
+        let selected = state.selected == Some(i) || targeted_point == Some(i);
+        let hovered = hit == Some(i)
+            || state.dragging.is_some_and(|d| d.point == i)
+            || targeted_point == Some(i);
         if hovered {
             ui.painter()
                 .circle_filled(p, 9., color.gamma_multiply(0.18));
@@ -1273,12 +1322,25 @@ pub(in crate::app) fn tone_curve_ui(
             Stroke::new(1.5, color),
         );
     }
-    let readout = state.dragging.map(|d| curve.points[d.point]).or_else(|| {
-        pointer.filter(|p| rect.contains(*p)).map(|p| {
-            let [x, _] = value(p);
-            [x, plot.evaluate(x)]
-        })
+    draw_photo_marks(ui.painter(), rect, marks, color, |x| {
+        screen([x, plot.evaluate(x)])
     });
+    let readout = state
+        .dragging
+        .map(|d| curve.points[d.point])
+        .or_else(|| targeted_point.map(|i| curve.points[i]))
+        .or_else(|| {
+            pointer.filter(|p| rect.contains(*p)).map(|p| {
+                let [x, _] = value(p);
+                [x, plot.evaluate(x)]
+            })
+        })
+        .or_else(|| {
+            marks.dot.map(|x| {
+                let x = x.clamp(0., 1.);
+                [x, plot.evaluate(x)]
+            })
+        });
     if let Some([x, y]) = readout {
         curve_overlay(ui, rect, &format!("{:.0} → {:.0}", x * 255., y * 255.));
     }
@@ -1315,6 +1377,39 @@ pub(in crate::app) fn tone_curve_ui(
     }
     ui.ctx().data_mut(|d| d.insert_temp(id, state));
     chosen
+}
+/// Where the photo shows on a tone curve, as 0–1 inputs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::app) struct PhotoMarks {
+    /// The pixel under the pointer on the photo: a faint vertical guide.
+    pub(in crate::app) guide: Option<f32>,
+    /// A dot on the curve: the pixel under the pointer, or what a targeted drag
+    /// took hold of, which stays put while the drag goes on.
+    pub(in crate::app) dot: Option<f32>,
+}
+/// Draws `marks` over the curve drawn in `rect`; `on_curve` places an input on
+/// it. The dot is solid, unlike a control point's hollow handle, so that it
+/// doesn't read as one.
+fn draw_photo_marks(
+    painter: &egui::Painter,
+    rect: Rect,
+    marks: PhotoMarks,
+    color: Color32,
+    on_curve: impl Fn(f32) -> Pos2,
+) {
+    let painter = painter.with_clip_rect(rect.expand(6.));
+    if let Some(x) = marks.guide {
+        painter.vline(
+            rect.left() + x.clamp(0., 1.) * rect.width(),
+            rect.y_range(),
+            Stroke::new(1., color.gamma_multiply(0.2)),
+        );
+    }
+    if let Some(x) = marks.dot {
+        let p = on_curve(x.clamp(0., 1.));
+        painter.circle_filled(p, 6.5, color.gamma_multiply(0.22));
+        painter.circle_filled(p, 3., color);
+    }
 }
 /// The point curve's hover tip, with Alt named as the platform's keyboard does.
 const CURVE_HINT: &str = if cfg!(target_os = "macos") {
@@ -2583,7 +2678,7 @@ pub(in crate::app) struct SegmentStyle {
 }
 /// The Library/Develop switcher in the top bar.
 pub(in crate::app) const TOP_BAR_SEGMENTS: SegmentStyle = SegmentStyle {
-    height: 26.,
+    height: 28.,
     font: 13.,
 };
 /// Toolbar controls, as tall as the toolbar buttons.
@@ -2778,6 +2873,19 @@ fn segment_track(
             egui::StrokeKind::Inside,
         );
     }
+    // Centre on the font's cap height (shared across every segment so baselines
+    // match) rather than the full line box, whose ascent headroom sits above
+    // capitals and would otherwise push labels low inside the pill.
+    let cap = ui.painter().layout_no_wrap(
+        "H".into(),
+        egui::FontId::proportional(font),
+        palette.tone(Tone::BRIGHT),
+    );
+    let cap_center = if cap.mesh_bounds.is_finite() {
+        cap.mesh_bounds.center().y
+    } else {
+        cap.size().y / 2.
+    };
     for (index, label) in labels.iter().enumerate() {
         let rect = segment(index as f32);
         // How much of the pill sits under this label.
@@ -2797,8 +2905,14 @@ fn segment_track(
             egui::FontId::proportional(font),
             palette.tone(Tone::BRIGHT),
         );
-        ui.painter()
-            .galley_with_override_text_color(rect.center() - text.size() / 2., text, color);
+        ui.painter().galley_with_override_text_color(
+            Pos2::new(
+                rect.center().x - text.size().x / 2.,
+                rect.center().y - cap_center,
+            ),
+            text,
+            color,
+        );
     }
     responses
         .into_iter()
@@ -2849,6 +2963,7 @@ pub(in crate::app) fn action_button(
             Sense::hover()
         },
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
     let (fill, stroke, ink) = if enabled {

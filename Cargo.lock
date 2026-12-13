@@ -4,9 +4,9 @@ version = 4
 
 [[package]]
 name = "ab_glyph"
-version = "0.2.32"
+version = "0.2.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01c0457472c38ea5bd1c3b5ada5e368271cb550be7a4ca4a0b4634e9913f6cc2"
+checksum = "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9"
 dependencies = [
  "ab_glyph_rasterizer",
  "owned_ttf_parser",
@@ -3598,9 +3598,9 @@ checksum = "8d22b0417f1838db5a3ac0b3f98dfe39f6fb73624aa0a27c6bbb5040b9c7db2b"
 
 [[package]]
 name = "owned_ttf_parser"
-version = "0.25.1"
+version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
+checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
 ]
@@ -3937,7 +3937,7 @@ dependencies = [
 
 [[package]]
 name = "rawmakase"
-version = "0.12.1"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -3965,6 +3965,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "rawmakase-ai-masks",
  "rawmakase-app",
@@ -3982,6 +3983,7 @@ dependencies = [
  "rawmakase-export",
  "rawmakase-extension",
  "rawmakase-extensions",
+ "rawmakase-faces",
  "rawmakase-fs",
  "rawmakase-hdr-merge",
  "rawmakase-inference",
@@ -4020,7 +4022,7 @@ dependencies = [
 
 [[package]]
 name = "rawmakase-ai-masks"
-version = "0.12.1"
+version = "0.13.1"
 dependencies = [
  "rawmakase-cancel",
  "rawmakase-extension",
@@ -4064,6 +4066,7 @@ dependencies = [
  "rawmakase-export",
  "rawmakase-extension",
  "rawmakase-extensions",
+ "rawmakase-faces",
  "rawmakase-fs",
  "rawmakase-hdr-merge",
  "rawmakase-inference",
@@ -4349,6 +4352,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rawmakase-faces"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "ort",
+ "rawmakase-cancel",
+ "rawmakase-inference",
+ "rawmakase-pack",
+ "tempfile",
+]
+
+[[package]]
 name = "rawmakase-fs"
 version = "0.1.0"
 dependencies = [
@@ -4422,7 +4437,7 @@ dependencies = [
 
 [[package]]
 name = "rawmakase-mcp"
-version = "0.12.1"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4439,7 +4454,7 @@ dependencies = [
 
 [[package]]
 name = "rawmakase-midi"
-version = "0.12.1"
+version = "0.13.1"
 dependencies = [
  "midir",
  "rawmakase-extension",
@@ -4507,6 +4522,7 @@ name = "rawmakase-raw"
 version = "0.1.0"
 dependencies = [
  "jxl-oxide",
+ "memmap2",
  "miniz_oxide 0.9.1",
  "rawmakase-cancel",
  "rawmakase-tiff",

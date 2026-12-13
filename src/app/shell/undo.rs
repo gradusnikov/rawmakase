@@ -27,6 +27,17 @@ enum Direction {
 }
 
 impl Editor {
+    /// Deletes all face data of the catalog (not undone), and every step of
+    /// people's from the undo log with it.
+    pub(in crate::app) fn delete_face_data(&mut self) -> anyhow::Result<()> {
+        // Auto Sync is told of the Develop steps the log takes first.
+        self.sync_undo();
+        self.core.delete_face_data()?;
+        if let Some(ui) = self.library_ui.as_deref_mut() {
+            ui.forget_face_data();
+        }
+        Ok(())
+    }
     /// Moves the changes Library and Develop made into the log, in the order
     /// they were made.
     pub(in crate::app) fn sync_undo(&mut self) {
@@ -35,12 +46,19 @@ impl Editor {
             self.note_for_auto_sync(change);
         }
     }
-    /// Records a drag still in progress as a step, in the log, so it is undone in
-    /// its place; the rest of the drag becomes a step of its own.
-    pub(in crate::app) fn finish_gesture(&mut self) {
+    /// Records a drag still in progress as a step without flushing any deferred
+    /// Library thumbnail (used before Undo/Redo so History applies first and any
+    /// thumbnail refresh targets the restored recipe).
+    pub(in crate::app) fn finish_gesture_core(&mut self) {
         self.core.document.edit.finish_gesture();
         self.sync_turn_state();
         self.sync_undo();
+    }
+    /// Records a drag still in progress as a step, in the log, so it is undone in
+    /// its place; the rest of the drag becomes a step of its own.
+    pub(in crate::app) fn finish_gesture(&mut self) {
+        self.finish_gesture_core();
+        self.flush_deferred_library_thumbnail();
     }
     /// Waits while Sync writes edits, which Undo could otherwise race.
     /// In AI Retouch, the area painted and not sent comes first: its newest
@@ -76,12 +94,16 @@ impl Editor {
     /// Shared by UI shortcuts and external commands; false preserves a failed step.
     pub(in crate::app) fn command_history(&mut self, redo: bool) -> bool {
         // A drag still held is a step of its own, which Auto Sync takes too; and an
-        // Auto Sync still to finish is part of the step Undo takes back.
-        self.finish_gesture();
+        // Auto Sync still to finish is part of the step Undo takes back. Defer any
+        // thumbnail refresh until History settles so Undo never publishes the edit
+        // it is about to revert.
+        self.finish_gesture_core();
         if !self.settle_auto_sync() {
+            self.flush_deferred_library_thumbnail();
             return false;
         }
         if self.core.activity.holds_catalog_writes() {
+            self.flush_deferred_library_thumbnail();
             return false;
         }
         let applied = self.step(if redo {
@@ -89,6 +111,7 @@ impl Editor {
         } else {
             Direction::Undo
         });
+        self.flush_deferred_library_thumbnail();
         self.sync_command_revision();
         self.load_reference();
         applied
@@ -102,7 +125,7 @@ impl Editor {
         }
         // A drag still held is the latest change, so it is what Undo takes back. A
         // mask drag ends there, so a Redo in the same frame cannot revive it.
-        self.finish_gesture();
+        self.finish_gesture_core();
         self.view.masking.end_drag();
         let log = &mut self.core.undo_log;
         let command = match direction {
@@ -113,7 +136,10 @@ impl Editor {
             return false;
         };
         let redo = direction == Direction::Redo;
-        let applied = if AppCore::command_needs_flush_before_apply(&command) && !self.flush() {
+        let mut dropped = false;
+        let applied = if AppCore::command_needs_flush_before_apply(&command)
+            && !self.flush_without_thumbnail()
+        {
             false
         } else {
             match self.core.apply_core_command(&mut command, redo) {
@@ -134,9 +160,17 @@ impl Editor {
                     true
                 }
                 CoreUndoOutcome::Failed => false,
+                CoreUndoOutcome::Dropped => {
+                    dropped = true;
+                    false
+                }
                 CoreUndoOutcome::NeedsFrontend => self.apply_frontend(&command, direction),
             }
         };
+        // Never to be applied: let go of, so the older steps can be undone.
+        if dropped {
+            return false;
+        }
         let log = &mut self.core.undo_log;
         match (direction, applied) {
             (Direction::Undo, true) | (Direction::Redo, false) => log.push_redo(command),
@@ -223,7 +257,7 @@ impl Editor {
                 };
                 // The open photo is saved first, so a failure leaves both
                 // photos and the command as they were.
-                if !self.flush() {
+                if !self.flush_without_thumbnail() {
                     return false;
                 }
                 let Some(library) = &mut self.core.library else {
@@ -308,7 +342,7 @@ impl Editor {
             Direction::Redo => "Redo",
         };
         // The open photo is saved first, so a failure changes nothing.
-        if !self.flush() {
+        if !self.flush_without_thumbnail() {
             return SyncRestored::Failed;
         }
         let Some(library) = &mut self.core.library else {

@@ -746,8 +746,15 @@ impl Editor {
         ui.spacing_mut().interact_size.y = size::ROW;
         ui.add_space(space::S);
         // Lensfun's database as the Lens Corrections panel shows it this frame.
+        let lensfun_db = self.core.lensfun.database();
+        let lensfun_matched = lensfun_db
+            .as_ref()
+            .zip(self.core.document.metadata.as_ref())
+            .filter(|(_, m)| !m.is_rendered())
+            .map(|(db, m)| self.core.lensfun.match_for(db, m));
         let lensfun_view = lensfun::View {
-            db: self.core.lensfun.database(),
+            db: lensfun_db,
+            matched: lensfun_matched,
             running: self.core.lensfun.running(),
             progress: self.core.lensfun.progress(),
             failure: self
@@ -847,6 +854,8 @@ impl Editor {
         };
         let mut requests = panels::Requests::default();
         let mut draft = self.begin_draft();
+        let curve_grab = self.targeted_curve_grab();
+        let hover_at = self.view.readout.at;
         let mut step = crate::app::develop::step_name::StepName::default();
         let mut curve_histogram_drawn = false;
         crate::app::ui::widgets::take_peeked(ui);
@@ -872,14 +881,18 @@ impl Editor {
                 r,
                 view,
                 || {
-                    curve_histogram_due
-                        .and_then(|(key, image)| {
-                            curve_histogram_drawn = true;
-                            curve_histograms.shown(key, image).map(|h| h.bins)
-                        })
-                        .unwrap_or(output_histogram)
+                    let shown = curve_histogram_due.and_then(|(key, image)| {
+                        curve_histogram_drawn = true;
+                        curve_histograms.shown(key, image)
+                    });
+                    panels::tone_curve::CurveBackdrop {
+                        histogram: shown.map_or(output_histogram, |(histogram, _)| histogram.bins),
+                        hover_rgb: shown.and_then(|(_, frame)| {
+                            crate::app::develop::sample_points::color_at(frame?, hover_at?)
+                        }),
+                    }
                 },
-                targeted,
+                curve_grab,
                 &saved_curves,
             ));
             requests.add(panels::mixer::show(

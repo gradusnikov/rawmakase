@@ -138,8 +138,8 @@ jobs:
       # libheif, installed above, decodes the HEIC pixel tests, which fail
       # here rather than skip without it.
       - run: |
-          PATH="/usr/bin/vendor_perl:$PATH" cargo test --locked --lib --bins --tests -p rawmakase -p rawmakase-app -p rawmakase-cli -p rawmakase-decode -p rawmakase-denoise -p rawmakase-dust -p rawmakase-export -p rawmakase-hdr-merge -p rawmakase-install -p rawmakase-selection -p rawmakase-ai-masks
-          cargo test --locked --doc -p rawmakase -p rawmakase-app -p rawmakase-cli -p rawmakase-decode -p rawmakase-denoise -p rawmakase-dust -p rawmakase-export -p rawmakase-hdr-merge -p rawmakase-install -p rawmakase-selection -p rawmakase-ai-masks
+          PATH="/usr/bin/vendor_perl:$PATH" cargo test --locked --lib --bins --tests -p rawmakase -p rawmakase-app -p rawmakase-cli -p rawmakase-decode -p rawmakase-denoise -p rawmakase-dust -p rawmakase-export -p rawmakase-hdr-merge -p rawmakase-install -p rawmakase-selection -p rawmakase-faces -p rawmakase-ai-masks
+          cargo test --locked --doc -p rawmakase -p rawmakase-app -p rawmakase-cli -p rawmakase-decode -p rawmakase-denoise -p rawmakase-dust -p rawmakase-export -p rawmakase-hdr-merge -p rawmakase-install -p rawmakase-selection -p rawmakase-faces -p rawmakase-ai-masks
           cargo test --locked --lib --bins -p rawmakase --no-default-features
         env:
           RAWMAKASE_REQUIRE_EXIFTOOL: "1"
@@ -237,8 +237,7 @@ jobs:
 
   # Without this job the macOS-only code is compiled for the first time by
   # release.yml, after the release commit is already on main, so a macOS-only
-  # break holds up the release instead of the pull request. Apple Silicon only:
-  # the Intel runner is a second runner for the same sources. fmt is
+  # break holds up the release instead of the pull request. fmt is
   # platform-independent and runs in the lint job.
   check-macos:
     name: Test on macOS

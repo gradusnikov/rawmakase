@@ -70,6 +70,23 @@ fn linear_gradient_fades_from_start_to_end() {
     assert!((50..150).all(|x| at(x + 1) <= at(x)));
     assert!(at(55) > 0.98 && at(145) < 0.02);
 }
+/// LRTimelapse carries its deflicker and Holy Grail exposure in a linear
+/// gradient that lies wholly above the frame ("#LRT internal use", full at
+/// y = -0.3, zero at y = -0.31), so that it covers every pixel at full
+/// strength. Turned the other way it covers none.
+#[test]
+fn linear_gradient_outside_the_frame_covers_all_of_it_or_none() {
+    let im = image(200, 100);
+    let covers = |from: [f32; 2], to: [f32; 2]| {
+        weights(
+            &im,
+            group(vec![MaskComponent::new(MaskShape::Linear { from, to })]),
+            None,
+        )
+    };
+    assert!(covers([0.5, -0.3], [0.5, -0.31]).iter().all(|w| *w == 1.));
+    assert!(covers([0.5, -0.31], [0.5, -0.3]).iter().all(|w| *w == 0.));
+}
 #[test]
 fn radial_gradient_feathers_within_its_edge_and_rotates() {
     let im = image(200, 200);
@@ -506,9 +523,11 @@ fn full_frame_mask_equals_the_global_slider() {
                 highlights: -0.4,
                 ..Default::default()
             },
+            // A mask's Shadows and Highlights are the global sliders through Camera Raw's
+            // mask curve.
             Recipe {
-                shadows: 0.5,
-                highlights: -0.4,
+                shadows: crate::develop::masks::local::mask_tone(0.5),
+                highlights: crate::develop::masks::local::mask_tone(-0.4),
                 ..base.clone()
             },
         ),
@@ -561,15 +580,18 @@ fn full_frame_mask_equals_the_global_slider() {
     }
 }
 /// Black adaptation follows Shadows only where a mask contributes, including a
-/// mask cancelling a positive global adjustment. Camera Raw full-frame probes
-/// match global Shadows with both Auto and None default-black rendering.
+/// mask cancelling a positive global adjustment (a mask's −50 is the global −59, through
+/// Camera Raw's mask curve). Camera Raw full-frame probes match global Shadows with both
+/// Auto and None default-black rendering.
 #[test]
 fn masked_shadows_adapts_black_locally_and_can_cancel_global_shadows() {
+    use crate::develop::masks::local::mask_tone;
     let im = image(120, 80);
     let base = Recipe::with_profiles(&im.metadata, &[]);
     for (global, local) in [
         (0., 1.),
         (0.5, -0.5),
+        (mask_tone(0.5), -0.5),
         (0., 0.37),
         (0., -1.),
         (-0.5, -0.3),
@@ -595,8 +617,9 @@ fn masked_shadows_adapts_black_locally_and_can_cancel_global_shadows() {
             masks: vec![mask],
             ..recipe.clone()
         };
+        // A mask's Shadows adds to the global slider through Camera Raw's mask curve.
         let combined = Recipe {
-            shadows: global + local,
+            shadows: global + mask_tone(local),
             ..base.clone()
         };
         let a = crate::develop::render(&im, &masked.checked().unwrap(), 0, Cancel::NEVER).unwrap();
@@ -721,8 +744,9 @@ fn mask_exposure_keeps_shadows_base_on_the_measured_map() {
         }],
         ..base.clone()
     };
+    // A mask's Shadows is the global slider through Camera Raw's mask curve.
     let global_sh = Recipe {
-        shadows: 0.25,
+        shadows: crate::develop::masks::local::mask_tone(0.25),
         ..base.clone()
     };
     let out = |r: &Recipe| {

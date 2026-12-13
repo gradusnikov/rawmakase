@@ -10,7 +10,7 @@ use crate::app::shell::frame_keys::FrameKeys;
 use crate::app::shell::lights::Lights;
 use crate::app::shell::messages::Topic;
 use crate::app::shell::panels::WorkspacePanel;
-use crate::app::ui::design::{self, Tone, inset, space, text};
+use crate::app::ui::design::{self, Tone, inset, radius, size, space, text};
 use crate::app::ui::theme;
 use crate::app::ui::widgets::{TOP_BAR_SEGMENTS, segment_bar};
 use crate::app::work::{AUTO_SYNC, FILE_CHANGE, FOLDER_CHANGE, OUTPUT, SENDING, SIDECAR_SAVE};
@@ -32,6 +32,7 @@ impl Editor {
             return;
         }
         library.save_metadata_to_files(&ids);
+        self.take_library_messages();
     }
 
     /// Top-bar progress and Stop button while a manual Save Metadata to Files
@@ -95,6 +96,7 @@ impl Editor {
         use crate::app::library::CopyAction;
         use crate::app::library::{FileRequest, PreviewsRequest, outbox::Request};
         while let Some(request) = self.core.library.as_mut().and_then(|l| l.next_request()) {
+            self.take_library_messages();
             // Each of these opens a window: a confirmation, a folder to choose, a
             // name to type.
             let dialog = matches!(
@@ -192,6 +194,14 @@ impl Editor {
                 }) => self.name_new_folder(root, parent, name, photos, inside),
             }
         }
+        self.take_library_messages();
+    }
+    /// Whether the People view shows over the Library, hiding the photos the
+    /// selection holds: what acts on them (keys, the menu bar's items) does
+    /// nothing there.
+    pub(in crate::app) fn people_hides_photos(&self) -> bool {
+        self.core.module == Module::Library
+            && self.core.library.as_ref().is_some_and(|l| l.people_open())
     }
     /// Whether the Library's Auto-Stack by Capture Time window is open.
     pub(in crate::app) fn auto_stack_open(&self) -> bool {
@@ -261,7 +271,11 @@ impl Editor {
         match self.core.module {
             Module::Library => {
                 live.push(Context::Library);
-                if let Some(library) = &self.core.library {
+                if self.core.library.as_ref().is_some_and(|l| l.people_open()) {
+                    live.push(Context::People);
+                }
+                // The People view takes no photo keys: the grid behind it is hidden.
+                if let Some(library) = self.core.library.as_ref().filter(|l| !l.people_open()) {
                     live.push(if library.survey_open() {
                         Context::Survey
                     } else if library.compare_open() {
@@ -299,7 +313,17 @@ impl Editor {
 
     pub(in crate::app) fn metadata_shortcuts(&mut self, ctx: &egui::Context) {
         self.keys(ctx);
+        // The People view hides the photos a rating, flag or label would go to.
+        let people = self.people_hides_photos();
         if self.core.activity.is_busy() {
+            return;
+        }
+        // Its own keys instead: choosing faces, confirming and taking them back.
+        if people {
+            if let Some(mut library) = self.library_host() {
+                library.selection_keys(ctx);
+            }
+            self.take_library_messages();
             return;
         }
         // With a brush tool open, [ and ] size the brush instead of rating the
@@ -350,6 +374,7 @@ impl Editor {
         {
             library.selection_keys(ctx);
         }
+        self.take_library_messages();
     }
     /// How fast the Library renders edited previews and builds editable
     /// previews: at full pace only with the Library in front and nothing else
@@ -388,7 +413,9 @@ impl Editor {
     /// preserving the after-Develop-frame order of `add_merged` / `add_stitched`
     /// / `add_edits`. View-driven work (per-consumer preview demand passes,
     /// `smart_editor_window`, `updates.receipt.acknowledge()`, `folder_sync`
-    /// review modal opening, and `library.sync_textures`) stays in the view.
+    /// review modal opening, `library.sync_textures`, and `library.poll_people`,
+    /// which saves the faces found only while the window is drawn, as before the
+    /// tick) stays in the view.
     pub(in crate::app) fn tick(
         &mut self,
         host: crate::app::shell::host::HostState,
@@ -448,6 +475,7 @@ impl Editor {
         if stack_bursts && let Some(library) = &mut self.core.library {
             library.make_import_stacks();
         }
+        self.take_library_messages();
         self.poll_preview_builds();
         self.compare_one_to_one();
         self.poll_editable_builds();
@@ -513,6 +541,10 @@ impl Editor {
         let pace = self.preview_pace();
         let display = self.view.display_profile();
         let map_source = self.map.source();
+        let faces_dir = self.core.faces_model.path();
+        let onnx_runtime = self.core.onnx_runtime.clone();
+        let changing = self.core.activity.is_changing_folder();
+        let mut people_due = None;
         if let Some(mut library) = self.library_host() {
             // Over whatever is shown, an empty Library or Develop included:
             // while it is open it holds the keys (`workspace_modal`).
@@ -524,7 +556,27 @@ impl Editor {
             library.begin_egui_demand_pass();
             library.poll_previews();
             library.sync_textures(&ctx);
+            let models = faces_dir
+                .as_deref()
+                .map(|dir| crate::app::library::FaceModels {
+                    dir,
+                    runtime: &onnx_runtime,
+                });
+            // A folder change (Synchronize Folder, Add Photo Folder, Import from
+            // Another Catalog, a merge's or Edit In's file added) writes the
+            // catalog on a connection of its own until the catalog opens again,
+            // and choosing the folder counts as one already: a scan neither saves
+            // nor starts meanwhile, and is scanned again after, and grouping's
+            // answer is written after.
+            if changing {
+                library.stop_people_scan();
+            }
+            people_due = library.poll_people(models, busy || changing, changing);
         }
+        if let Some(at) = people_due {
+            self.schedule_at(at);
+        }
+        self.take_library_messages();
         self.egui_views = Default::default();
         self.tick_visible_before_frame();
         self.themes.apply_if_dirty(&ctx);
@@ -536,6 +588,9 @@ impl Editor {
         // Before any of the frame's keys are read.
         crate::app::library::take_folder_filter_escape(&ctx);
         crate::app::ui::widgets::take_slider_escape(&ctx);
+        if let Some(mut library) = self.library_host() {
+            library.take_face_name_keys(&ctx);
+        }
         // Preferences is modal: keys go to it, not to the photo behind.
         #[cfg(target_os = "macos")]
         self.native_menu_actions(&ctx);
@@ -597,6 +652,7 @@ impl Editor {
         } else {
             crate::app::library::Action::None
         };
+        self.take_library_messages();
         if self.core.chrome.shown(self.core.module) {
             self.workspace_bar(ui, sidebar_shown);
         }
@@ -707,6 +763,7 @@ impl Editor {
         if self.core.chrome.hidden(self.core.module) {
             title_bar_pad(ui);
         }
+        self.take_library_messages();
         self.library_requests(&ctx);
         self.tick_visible_after_frame();
         // Strictly view-driven: opens the folder-sync review modal once ready.
@@ -729,6 +786,7 @@ impl Editor {
             if let Some(library) = &mut self.core.library {
                 library.finish_ready_reread(reread, abort_reason);
             }
+            self.take_library_messages();
         }
         if let Some(library) = &mut self.core.library
             && let Some(edited) = library.take_reread_finished()
@@ -752,10 +810,11 @@ impl Editor {
         self.edit_in_window(&ctx);
         self.file_op_window(&ctx);
         // Opened from the sidebar in either module, with or without photos.
-        if let Some(asked) = self
+        let collection_asked = self
             .library_host()
-            .and_then(|mut l| l.collection_dialog_window(&ctx))
-        {
+            .and_then(|mut l| l.collection_dialog_window(&ctx));
+        self.take_library_messages();
+        if let Some(asked) = collection_asked {
             self.create_collection_of_copies(asked);
         }
         self.shortcuts_window(&ctx);
@@ -778,6 +837,8 @@ impl Editor {
         // Last, after whatever else this frame opened or asked: see its docs.
         self.develop_key_steps(&ctx, typing);
         self.develop_rotate_keys(&ctx);
+        // After the photo views and every key that may turn the magnifier on.
+        self.magnifier_cue(&ctx);
         // A press that ran neither of two commands on one key says so.
         for report in FrameKeys::of(&ctx).take_reports() {
             self.core.messages.warn(report);
@@ -894,7 +955,11 @@ impl Editor {
         }
     }
     fn workspace_shortcuts(&mut self, ctx: &egui::Context) {
-        if !self.core.activity.is_busy() && self.keys(ctx).take(&bindings::SAVE_METADATA).is_some()
+        // Over the People view the key is taken and does nothing: it would write the
+        // sidecars of the photos hidden behind it.
+        if !self.core.activity.is_busy()
+            && self.keys(ctx).take(&bindings::SAVE_METADATA).is_some()
+            && !self.people_hides_photos()
         {
             let ids = self.preview_command_scope();
             if !ids.is_empty() {
@@ -948,13 +1013,17 @@ impl Editor {
             {
                 self.request_import();
             }
+            // What acts on the photos the People view hides takes the key and does
+            // nothing there.
+            let hidden = self.people_hides_photos();
             // Lightroom's Edit in Photoshop: the first external editor, in
             // Library and Develop.
-            if self.keys(ctx).take(&bindings::EDIT_IN).is_some() {
+            if self.keys(ctx).take(&bindings::EDIT_IN).is_some() && !hidden {
                 self.edit_in_chosen(0);
             }
             // Photo › Photo Merge › HDR…, in Library and Develop.
             if self.keys(ctx).take(&bindings::MERGE_HDR).is_some()
+                && !hidden
                 && let Some(ids) = self.core.library.as_ref().map(|l| l.selected_ids())
                 && ids.len() > 1
             {
@@ -962,6 +1031,7 @@ impl Editor {
             }
             // Photo › Photo Merge › Panorama…, in Library and Develop.
             if self.keys(ctx).take(&bindings::MERGE_PANO).is_some()
+                && !hidden
                 && let Some(ids) = self.core.library.as_ref().map(|l| l.selected_ids())
                 && ids.len() > 1
             {
@@ -969,7 +1039,7 @@ impl Editor {
             }
             // Lightroom's Create Virtual Copy, in Library and Develop.
             // Only the first key-down: a held key must not make copy after copy.
-            if self.keys(ctx).take(&bindings::VIRTUAL_COPY).is_some() {
+            if self.keys(ctx).take(&bindings::VIRTUAL_COPY).is_some() && !hidden {
                 let id = if self.core.module == Module::Library {
                     self.core.library.as_ref().and_then(|l| l.selected())
                 } else {
@@ -1122,7 +1192,7 @@ impl Editor {
             self.catalog_dialog(CatalogDialog::Folder(FolderAction::Add), ctx);
             ui.close();
         }
-        if menu_row(ui, Icon::Export, "Import Photos…", location.is_some())
+        if menu_row(ui, Icon::Import, "Import Photos…", location.is_some())
             .on_hover_text("Copy photos from a card or folder into the library")
             .clicked()
         {
@@ -1399,6 +1469,9 @@ impl Editor {
                     self.preview_build_progress(ui);
                     self.editable_build_progress(ui);
                     self.folder_sync_progress(ui);
+                    if let Some(mut library) = self.library_host() {
+                        library.people_progress_bar(ui);
+                    }
                     self.file_op_progress(ui);
                     self.merge_hdr_progress(ui);
                     self.merge_pano_progress(ui);
@@ -1526,9 +1599,26 @@ impl Editor {
         let zoom_changed = self.view.zoom.on != before.on;
         let now = ui.ctx().input(|i| i.time);
         let double = self.view.masking.spent.repeated_click(&response);
+        // The faces found, placed through the edit as Develop places its tools'.
+        let shown = self.view.shown_rect.filter(|_| !self.view.zoom.on);
+        let image = self.core.document.full().cloned();
+        let recipe = self.effective_recipe();
         let Some(mut library) = self.library_host() else {
             return;
         };
+        if let (Some(rect), Some(image)) = (shown, &image) {
+            let map = crate::develop::ViewMapping::new(image, &recipe);
+            // Develop's image space is the camera's default crop, turned: the faces
+            // show only where the preview they were found in has its shape.
+            let aspect = map.frame().aspect();
+            library.face_boxes(ui, id, area, rect, aspect, |p| {
+                let [u, v] = map.to_view_in_front(p)?;
+                Some(egui::pos2(
+                    rect.left() + u * rect.width(),
+                    rect.top() + v * rect.height(),
+                ))
+            });
+        }
         library.loupe_overlay(ui.painter(), area);
         if opened_from_copy {
             crate::app::develop::viewport::editable_preview_badge(ui, area);
@@ -1550,7 +1640,13 @@ impl Editor {
         let ctx = ui.ctx().clone();
         // Export… and Export with Previous work in the Library too, on its selection.
         // Behind any dialog they don't; the chord is read from the key press itself.
-        if !self.command_modal() && !self.core.activity.is_busy() && !ctx.text_edit_focused() {
+        // Nor in the People view, which hides the photos they would act on.
+        let people = self.core.library.as_ref().is_some_and(|l| l.people_open());
+        if !self.command_modal()
+            && !self.core.activity.is_busy()
+            && !ctx.text_edit_focused()
+            && !people
+        {
             let keys = self.keys(&ctx);
             let export = keys.take_first(&[
                 &bindings::LIBRARY_EXPORT,
@@ -1605,6 +1701,7 @@ impl Editor {
                     library.step_keyword_set(next);
                 }
             }
+            self.take_library_messages();
         }
         // The catalog's sidebar, drawn before the bar, asked for this.
         let mut action = sidebar;
@@ -1622,6 +1719,7 @@ impl Editor {
                 crate::app::library::Action::None
             });
         }
+        self.take_library_messages();
         let develops = self.core.library.as_ref().and_then(|l| l.loupe_develops());
         if develops != self.core.loupe_tried() {
             self.core.set_loupe_tried(None);
@@ -1648,6 +1746,7 @@ impl Editor {
                 "the view changed what the filmstrip shows",
             );
         }
+        self.take_library_messages();
         self.library_action(action, &ctx);
     }
     /// Does what the Library's grid, filmstrip or sidebar asked, unless a
@@ -1673,8 +1772,8 @@ impl Editor {
         }
     }
     /// The catalog's sidebar, on the left in both modules: its folders and
-    /// collections, with the Library's Export… at the foot.
-    fn library_left_panel(&mut self, ui: &mut egui::Ui) -> crate::app::library::Action {
+    /// collections, with Import… and Export… pinned at the foot.
+    pub(super) fn library_left_panel(&mut self, ui: &mut egui::Ui) -> crate::app::library::Action {
         let palette = theme::palette(ui.ctx());
         let mut action = crate::app::library::Action::None;
         egui::Panel::left("library-sidebar")
@@ -1689,15 +1788,78 @@ impl Editor {
             .show(ui, |ui| {
                 let busy = self.core.activity.is_busy();
                 let _side = crate::app::ui::widgets::SectionSide::enter(ui, crate::app::ui::widgets::SectionGroup::LibraryLeft);
-                // Preferences and the shortcuts at the foot, with the Library's
-                // Export… for the photos selected; Develop's toolbar has its own.
-                // First, so Report an Issue stays clickable while the rest of
-                // the sidebar is disabled.
+                // Import… and Export… above Preferences, shortcuts and Report
+                // an Issue at the foot. Drawn first so Report an Issue stays
+                // clickable while the rest of the sidebar is disabled.
+                let mut import = false;
                 let mut export = false;
+                // The People view hides the photos chosen, as the menu bar's
+                // Export… and its key know.
+                let hidden = self.people_hides_photos();
+                let can_export = match self.core.module {
+                    Module::Library => !hidden,
+                    // Match Develop's photo menu: wait until the full image is
+                    // loaded so export_scope captures the open edit, not a
+                    // catalog-only fallback.
+                    Module::Develop => self.core.document.full().is_some(),
+                };
                 egui::Panel::bottom("library-export")
-                    .frame(egui::Frame::new().inner_margin(design::margin(0., space::M)))
+                    .frame(egui::Frame::new().inner_margin(egui::Margin {
+                        left: 0,
+                        right: 0,
+                        top: 0,
+                        bottom: space::M as i8,
+                    }))
                     .show_separator_line(false)
                     .show(ui, |ui| {
+                        if self.core.library.is_some() {
+                            let (line_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), space::HAIR),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().line_segment(
+                                [line_rect.left_center(), line_rect.right_center()],
+                                egui::Stroke::new(space::HAIR, palette.tone(Tone::CARD)),
+                            );
+                            ui.add_space(space::M);
+                            egui::Frame::new()
+                                .inner_margin(design::margin(inset::SIDEBAR_ROWS, 0.))
+                                .show(ui, |ui| {
+                                    let width = ((ui.available_width() - space::S) / 2.).max(0.);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = space::S;
+                                        import = sidebar_footer_button(
+                                            ui,
+                                            "Import…",
+                                            crate::app::ui::icons::Icon::Import,
+                                            width,
+                                            !busy,
+                                        )
+                                        .on_hover_text(if cfg!(target_os = "macos") {
+                                            "Copy photos from a card or folder into the library · ⇧⌘I"
+                                        } else {
+                                            "Copy photos from a card or folder into the library · Ctrl+Shift+I"
+                                        })
+                                        .clicked();
+                                        export = sidebar_footer_button(
+                                            ui,
+                                            "Export…",
+                                            crate::app::ui::icons::Icon::Export,
+                                            width,
+                                            !busy && can_export,
+                                        )
+                                        .on_hover_text(if cfg!(target_os = "macos") {
+                                            "Export the selected photos · ⇧⌘E"
+                                        } else {
+                                            "Export the selected photos · Ctrl+Shift+E"
+                                        })
+                                        .clicked();
+                                    });
+                                });
+                            ui.add_space(space::S);
+                        } else {
+                            ui.add_space(space::M);
+                        }
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.;
                             ui.add_enabled_ui(!busy, |ui| {
@@ -1707,28 +1869,6 @@ impl Editor {
                             });
                             ui.add_space(space::XS);
                             self.report_issue_button(ui);
-                            if self.core.library.is_some() && self.core.module == Module::Library {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if busy {
-                                            ui.disable();
-                                        }
-                                        export = crate::app::ui::widgets::action_button(
-                                            ui,
-                                            "Export…",
-                                            Some(crate::app::ui::icons::Icon::Export),
-                                            true,
-                                        )
-                                        .on_hover_text(if cfg!(target_os = "macos") {
-                                            "Export the selected photos · ⇧⌘E"
-                                        } else {
-                                            "Export the selected photos · Ctrl+Shift+E"
-                                        })
-                                        .clicked();
-                                    },
-                                );
-                            }
                         });
                     });
                 // Drawn before the bar, which disables what follows it.
@@ -1763,7 +1903,10 @@ impl Editor {
                 egui::Frame::new()
                     .inner_margin(design::margin(inset::SIDEBAR_ROWS, 0.))
                     .show(ui, |ui| self.catalog_switcher(ui, Some(ui.available_width())));
-                if export {
+                if import && !busy {
+                    action.then(crate::app::library::Action::ImportPhotos);
+                }
+                if export && !busy && can_export {
                     self.open_export_dialog();
                 }
                 if let Some(mut library) = self.library_host() {
@@ -1828,6 +1971,7 @@ impl Editor {
                     self.view.backdrop,
                 );
                 let develops = l.loupe_develops();
+                self.take_library_messages();
                 if let Some(id) = develops {
                     self.loupe_viewport(ui, id);
                 } else if loupe && self.view.zoom.on {
@@ -1885,12 +2029,18 @@ impl Editor {
         let mut action = crate::app::library::Action::None;
         // Dark as Develop's right panels and the catalog's sidebar.
         let fill = theme::palette(ui.ctx()).tone(Tone::WINDOW);
+        // Its controls act on the photos selected, which the People view hides: drawn
+        // off there, as the menu bar's items are.
+        let hidden = self.people_hides_photos();
         egui::Panel::right("library-info")
             .default_size(270.)
             .min_size(LIBRARY_INFO_MIN)
             .max_size(420.)
             .frame(egui::Frame::side_top_panel(ui.style()).fill(fill))
             .show(ui, |ui| {
+                if hidden {
+                    ui.disable();
+                }
                 let _side = crate::app::ui::widgets::SectionSide::enter(
                     ui,
                     crate::app::ui::widgets::SectionGroup::LibraryRight,
@@ -1935,6 +2085,7 @@ impl Editor {
                         quick = crate::app::library::batch::quick_develop(ui, presets, count)
                     }));
                 }
+                self.take_library_messages();
                 if let Some(request) = quick {
                     self.quick_develop_request(request);
                 }
@@ -2443,7 +2594,6 @@ impl Editor {
         let current = self.core.document.catalog_photo;
         let modifiers = ui.input(|i| i.modifiers);
         let mut strip_outcome = None;
-        let mut messages = crate::app::shell::messages::Messages::default();
         if let Some(mut library) = self.library_host() {
             let strip = library.filmstrip_panel(
                 ui,
@@ -2451,9 +2601,6 @@ impl Editor {
                 crate::app::library::Module::Develop,
                 Some(buttons),
             );
-            if strip.metadata_changed {
-                messages.absorb(&mut library.messages);
-            }
             let selected = matches!(
                 strip.pick,
                 Some(crate::app::library::Pick::Show(id))
@@ -2461,7 +2608,7 @@ impl Editor {
             );
             strip_outcome = Some((strip, selected));
         }
-        self.core.messages.absorb(&mut messages);
+        self.take_library_messages();
         if let Some((strip, selected)) = strip_outcome {
             if let Some(click) = strip.transfer {
                 self.transfer_clicked(click);
@@ -3135,6 +3282,72 @@ fn menu_row(
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(text::BODY),
+        color,
+    );
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+/// A quiet full-width-split button in the catalog sidebar's footer
+/// (`Import…` and `Export…`): icon and label centred together.
+fn sidebar_footer_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: crate::app::ui::icons::Icon,
+    width: f32,
+    enabled: bool,
+) -> egui::Response {
+    let palette = theme::palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, size::FIELD),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let (fill, stroke, ink) = if !enabled {
+        (Tone::BAR, Tone::CARD, Tone::DISABLED)
+    } else if pressed {
+        (Tone::HOVER, Tone::PRESSED, Tone::STRONG)
+    } else if hovered {
+        (Tone::RAISED, Tone::PRESSED, Tone::STRONG)
+    } else {
+        (Tone::CARD, Tone::OUTLINE, Tone::TEXT)
+    };
+    ui.painter().rect(
+        rect,
+        radius::CONTROL,
+        palette.tone(fill),
+        egui::Stroke::new(space::HAIR, palette.tone(stroke)),
+        egui::StrokeKind::Inside,
+    );
+    let color = palette.tone(ink);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.into(), egui::FontId::proportional(text::LABEL), color);
+    let icon_size = 13.;
+    let gap = space::XS;
+    let content = icon_size + gap + galley.size().x;
+    let left = rect.center().x - content / 2.;
+    crate::app::ui::icons::paint_at(
+        ui.painter(),
+        icon,
+        Pos2::new(left + icon_size / 2., rect.center().y),
+        icon_size,
+        color,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            left + icon_size + gap,
+            rect.center().y - galley.size().y / 2.,
+        ),
+        galley,
         color,
     );
     if enabled {

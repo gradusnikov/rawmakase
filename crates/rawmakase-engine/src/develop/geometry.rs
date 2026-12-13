@@ -261,6 +261,16 @@ impl Geometry {
     pub fn crop(&self) -> [f32; 4] {
         self.crop
     }
+    /// Remaps output `[0..width, 0..height]` onto normalized sub-rectangle `[u0, v0, u1, v1]`
+    /// of this geometry's current output frame, so a reduced preview of a sub-region samples
+    /// the exact coordinates the viewport stretches it over.
+    pub(crate) fn subrect(&mut self, [u0, v0, u1, v1]: [f32; 4], width: u32, height: u32) {
+        let [cl, ct, cr, cb] = self.crop;
+        let (cw, ch) = (cr - cl, cb - ct);
+        self.crop = [cl + u0 * cw, ct + v0 * ch, cl + u1 * cw, ct + v1 * ch];
+        self.width = width;
+        self.height = height;
+    }
     /// Upright followed by the Transform sliders, output to source, in 0–1 coordinates
     /// of the photo as recorded (`width` by `height`). Camera Raw applies both in that
     /// frame, before rotating or flipping the photo, so on a photo turned to portrait
@@ -394,10 +404,30 @@ impl Geometry {
     /// Output position (0–1 over the view) of decoded sample coordinates (`x`, `y`):
     /// the inverse of [`Self::source`].
     pub fn view(&self, x: f32, y: f32) -> [f32; 2] {
+        let [x, y] = self.in_frame(x, y);
+        self.frame_to_view(x, y)
+    }
+    /// [`Geometry::view`], or `None` when Upright's perspective puts the point behind
+    /// the camera (its homography's w at or below zero, on the other side from the
+    /// frame's middle), where `view` would place it
+    /// mirrored: for placing what must not show where the photo doesn't, such as a
+    /// face's region.
+    pub fn view_in_front(&self, x: f32, y: f32) -> Option<[f32; 2]> {
+        let [x, y] = self.in_frame(x, y);
+        let behind = self.forward.is_some_and(|f| {
+            let w = |x: f32, y: f32| f[2][0] * x + f[2][1] * y + f[2][2];
+            // On the side of the frame's middle, which is in front: a matrix scaled by a
+            // negative number (a hand-edited Upright one) places points as one scaled
+            // by a positive one, w's sign and all.
+            w(x, y) * w(0.5, 0.5).signum() <= 1e-6
+        });
+        (!behind).then(|| self.frame_to_view(x, y))
+    }
+    /// Position (`x`, `y`) of the source in Upright's frame.
+    fn in_frame(&self, x: f32, y: f32) -> [f32; 2] {
         let x = ((x + 0.5) / self.source_width as f32 - self.inset[0]) / self.inset[2];
         let y = ((y + 0.5) / self.source_height as f32 - self.inset[1]) / self.inset[3];
-        let [x, y] = self.manual.map_or([x, y], |m| m.output(x, y));
-        self.frame_to_view(x, y)
+        self.manual.map_or([x, y], |m| m.output(x, y))
     }
     /// View position of position (`x`, `y`) in Upright's frame.
     fn frame_to_view(&self, x: f32, y: f32) -> [f32; 2] {
@@ -609,6 +639,38 @@ mod manual_distortion_tests {
                 "{got:?}"
             );
         }
+    }
+
+    /// A point Upright's perspective puts behind the camera (its homography's w below
+    /// zero) has no place in the view: [`Geometry::view`] would place it mirrored,
+    /// [`Geometry::view_in_front`] gives none. Points in front are placed alike.
+    #[test]
+    fn a_point_behind_the_camera_has_no_place_in_front() {
+        let im = photo();
+        let mut g = Geometry::new(&im, &Recipe::default(), 0);
+        // w = 1 − 1.5x: in front left of two thirds across, behind right of it.
+        g.forward = Some([[1., 0., 0.], [0., 1., 0.], [-1.5, 0., 1.]]);
+        let (w, h) = (im.width as f32, im.height as f32);
+        let left = [0.25 * w - 0.5, 0.5 * h - 0.5];
+        let right = [0.75 * w - 0.5, 0.5 * h - 0.5];
+        assert_eq!(
+            g.view_in_front(left[0], left[1]),
+            Some(g.view(left[0], left[1]))
+        );
+        assert_eq!(g.view_in_front(right[0], right[1]), None);
+        // The same homography scaled by −1 places every point alike.
+        g.forward = Some([[-1., 0., 0.], [0., -1., 0.], [1.5, 0., -1.]]);
+        assert_eq!(
+            g.view_in_front(left[0], left[1]),
+            Some(g.view(left[0], left[1]))
+        );
+        assert_eq!(g.view_in_front(right[0], right[1]), None);
+        // Without a homography every point is in front.
+        g.forward = None;
+        assert_eq!(
+            g.view_in_front(right[0], right[1]),
+            Some(g.view(right[0], right[1]))
+        );
     }
 }
 #[cfg(test)]

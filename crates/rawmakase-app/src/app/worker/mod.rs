@@ -78,6 +78,8 @@ pub enum Event {
     /// AI Film Dust Removal's model pack finished installing or removing.
     FilmDustModelInstalled(Result<(), crate::model_install::InstallError>),
     FilmDustModelRemoved(Result<(), String>),
+    /// The face models finding people runs finished installing, or why not.
+    FaceModelInstalled(Result<(), crate::model_install::InstallError>),
     /// A Lensfun database job finished (`app::develop::lensfun`).
     Lensfun {
         generation: u64,
